@@ -22,3 +22,5 @@
 - 无任何密钥/密码写死在源码中；SS、Portal、TTS 的凭据都在设备 NVS 里配置
 - 刷机四件套（bootloader/partition-table/ota_data_initial/muse-gadget）不写 NVS，配置保留
 - 构建：ESP-IDF v6.0.3，sdkconfig 见 esp32/devices/sdkconfig.muse-cjk-noto
+- 24px 字体文件 muse_font_cjk_noto_24.c 因单文件过大拆成 .part00-.part04 存档，
+  构建前合并：cat esp32/components/muse/fonts/muse_font_cjk_noto_24.c.part* > esp32/components/muse/fonts/muse_font_cjk_noto_24.c
