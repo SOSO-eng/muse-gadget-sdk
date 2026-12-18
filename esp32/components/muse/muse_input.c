@@ -68,6 +68,12 @@
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 #include "muse_subs.h"
 #endif
+#if CONFIG_MUSE_HATCH
+#include "muse_tts.h"
+#include "muse_ota.h"
+#include "muse_ss.h"
+#include "muse_portal.h"
+#endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
 #endif
@@ -372,17 +378,11 @@ static volatile bool s_nap_now;   /* ">nap": asleep, as if on battery, nap witho
  * muse_wheel.h): its own time, so the hold threshold counts from the press.
  * Input task only; 0: now. */
 static int64_t s_post_at_us;
-#if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
-static bool s_post_touch;   /* the talk press being posted came from the screen or a touch pad */
-#endif
 
 static void post(muse_ptt_t type, bool wake)
 {
     muse_input_event_t ev = { .type = type, .wake = wake, .epoch = muse_input_call_epoch(),
                               .at_us = s_post_at_us ? s_post_at_us : esp_timer_get_time() };
-#if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
-    ev.touch = type == MUSE_PTT_DOWN && s_post_touch;
-#endif
     if (type == MUSE_PTT_DOWN) {
         /* The reply goes quiet at touch-down (its audio kept), so the press's
          * pre-roll doesn't record it: the barge-in echo rule. */
@@ -435,7 +435,7 @@ static void power_off(void)
          * nap's as-if battery: on USB this board's latch stays held, and once USB goes it's off with only its
          * switch to bring it back (the ESP-Mosaico). */
         ESP_LOGW(TAG, "power-off refused: on USB power, which holds this board's latch on (unplug first)");
-        (void)muse_state_set_caption_owned("Unplug first");   /* a refusal research activity never covers */
+        muse_state_set_caption("Unplug first");
         return;
     }
     ESP_LOGI(TAG, "shutting down");
@@ -462,7 +462,7 @@ static void power_off(void)
     ESP_LOGE(TAG, "power-off failed (%s)", esp_err_to_name(err));
     muse_voice_cancel_shutdown();
     muse_state_set_mode(MUSE_MODE_IDLE);
-    (void)muse_state_set_caption_owned("Couldn't power off");   /* a failure research never covers */
+    muse_state_set_caption("Couldn't power off");
 }
 
 static void restart(void)
@@ -508,11 +508,10 @@ static void toggle_phone_setup(void)
     muse_ble_status_t b;
     muse_ble_status(&b);
     if (on && b.name[0]) {
-        /* The setup name stays up: it is the instruction for pairing, an
-         * owner's caption research activity never covers. */
-        (void)muse_state_set_caption_owned("Phone setup: %s", b.name);
+        /* The setup name stays up: it is the instruction for pairing. */
+        muse_state_set_caption("Phone setup: %s", b.name);
     } else if (on) {
-        (void)muse_state_set_caption_owned("Phone setup on");
+        muse_state_set_caption("Phone setup on");
     } else {
         /* Off is a confirmation, not a state worth keeping on screen. */
         muse_state_set_hint("Phone setup off");
@@ -532,7 +531,6 @@ static void aux_button(bool pressed, bool edge)
     static int sleep_in;    /* ticks until a pending single press sleeps */
     static char saved_caption[64];
     static bool saved_hint;
-    static bool saved_owned;
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     static int64_t press_start_us;
     static bool boot_triggered;
@@ -569,9 +567,8 @@ static void aux_button(bool pressed, bool edge)
         if (held_us >= 1500000 && !hinted) {
             uint32_t v = UINT32_MAX;
             muse_state_caption(saved_caption, sizeof(saved_caption), &v);
-            saved_owned = muse_state_caption_is_owned();
             muse_state_poke();
-            (void)muse_state_set_caption_owned("HOLD 5S: RESET MUSE / 10S: WEATHERXM");   /* a warning research activity never covers */
+            muse_state_set_caption("HOLD 5S: RESET MUSE / 10S: WEATHERXM");
             wg1200_buzzer_beep(30);
             hinted = true;
         } else if (held_us >= 10000000 && !boot_triggered) {
@@ -579,13 +576,13 @@ static void aux_button(bool pressed, bool edge)
             reset_armed = false;
             swallow = true;
             muse_state_poke();
-            (void)muse_state_set_caption_owned("BOOTING WEATHERXM...");
+            muse_state_set_caption("BOOTING WEATHERXM...");
             wg1200_buzzer_beep(120);
             wxm_boot_return_to_weatherxm();
         } else if (held_us >= 5000000 && !reset_armed && !boot_triggered) {
             reset_armed = true;
             muse_state_poke();
-            (void)muse_state_set_caption_owned("RELEASE: RESET MUSE / HOLD 10S: WEATHERXM");
+            muse_state_set_caption("RELEASE: RESET MUSE / HOLD 10S: WEATHERXM");
             wg1200_buzzer_beep(60);
         }
         return;
@@ -598,8 +595,8 @@ static void aux_button(bool pressed, bool edge)
         swallow = true;
         muse_state_set_caption("RESETTING MUSE...");
         wg1200_buzzer_beep(120);
-        muse_settings_set_device_token("", false);
-        muse_settings_set_vm_id("");
+        muse_settings_set_hatch_token("", false);
+        muse_settings_set_hatch_vm("");
         muse_link_reset_setup();   /* wipes pairing and Wi-Fi, then restarts */
         return;
     }
@@ -613,8 +610,7 @@ static void aux_button(bool pressed, bool edge)
             uint32_t v = UINT32_MAX;
             muse_state_caption(saved_caption, sizeof(saved_caption), &v);
             saved_hint = muse_state_hint_pending();
-            saved_owned = muse_state_caption_is_owned();
-            (void)muse_state_set_caption_owned("Hold to power off");   /* a warning research activity never covers */
+            muse_state_set_caption("Hold to power off");
             hinted = true;
         } else if (held == LONG_TICKS) {
             swallow = true;
@@ -627,10 +623,6 @@ static void aux_button(bool pressed, bool edge)
             /* Let go early: cancel, and put back what was there, a hint as a hint. */
             if (saved_hint) {
                 muse_state_set_hint(saved_caption);
-            } else if (saved_owned) {
-                /* Put back an owner's caption as an owner's: the setup instruction
-                 * stays uncovered by research after a cancelled hold. */
-                (void)muse_state_set_caption_owned("%s", saved_caption);
             } else {
                 muse_state_set_caption("%s", saved_caption);
             }
@@ -640,11 +632,7 @@ static void aux_button(bool pressed, bool edge)
     }
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     else if (edge && !pressed && hinted) {
-        if (saved_owned) {
-            (void)muse_state_set_caption_owned("%s", saved_caption);
-        } else {
-            muse_state_set_caption("%s", saved_caption);
-        }
+        muse_state_set_caption("%s", saved_caption);
     }
 #endif
 }
@@ -1035,8 +1023,7 @@ static void watcher_buttons(unsigned ev)
         if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
             ESP_LOGI(TAG, "wheel: reviewing reply");
         } else if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
-            /* An answer to the wheel itself: an owner's caption, never covered by research. */
-            (void)muse_state_set_caption_owned("No reply yet");   /* not over an error or a turn's caption */
+            muse_state_set_caption("No reply yet");   /* not over an error or a turn's caption */
         }
     }
     if (ev & MUSE_BTN_TALK_RELEASE) {
@@ -1818,13 +1805,7 @@ static void input_task(void *arg)
 #if !CONFIG_MUSE_UI_FREEINK
             s_post_at_us = s_capacitive_press_at_us;   /* a pad's held press: its contact start, as the wheel's */
 #endif
-#if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
-            s_post_touch = (touch & MUSE_BTN_TALK_PRESS) != 0;   /* a touch's press (with a key's too: a touch's) */
-#endif
             talk_button(ev);
-#if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
-            s_post_touch = false;
-#endif
             s_post_at_us = 0;
 #endif
         }
@@ -1924,14 +1905,31 @@ static void input_task(void *arg)
     }
 }
 
-/* Reads the rest of a line into buf; false if it was too long (the rest is dropped). */
+/* Reads the rest of a line into buf; false if it was too long (the rest is dropped).
+ * CR ends a line too, not just LF: a terminal paste or script that separates
+ * lines with CR alone used to merge every following line into this one, so a
+ * short value (a >tts.url=) arrived hundreds of characters long and was
+ * rejected as too long. The LF of a CRLF pair is then read by the caller as
+ * an idle character and ignored. Bracketed-paste markers (ESC[200~ /
+ * ESC[201~) and other CSI sequences are dropped for the same reason. */
 static bool read_line(char *buf, size_t cap)
 {
     size_t len = 0;
     bool whole = true;
     uint8_t c;
-    while (muse_console_getc(&c) && c != '\n') {
-        if (c == '\r') {
+    while (muse_console_getc(&c)) {
+        if (c == '\n' || c == '\r') {
+            break;
+        }
+        if (c == 0x1b) { /* ESC: drop a CSI sequence, e.g. bracketed paste */
+            uint8_t d;
+            if (!muse_console_getc(&d)) {
+                break;
+            }
+            if (d == '[') {
+                while (muse_console_getc(&d) && !(d >= 0x40 && d <= 0x7e)) {
+                }
+            }
             continue;
         }
         if (len < cap - 1) {
@@ -1944,7 +1942,7 @@ static bool read_line(char *buf, size_t cap)
     return whole;
 }
 
-#if CONFIG_MUSE_VOICE_SESSION
+#if CONFIG_MUSE_HATCH
 #define CHAT_OVER_SERIAL "true"
 
 /*
@@ -1957,7 +1955,7 @@ static size_t s_chat_len;
 
 static void chat_line(char *piece, bool last, bool whole)
 {
-    size_t n = muse_chat_unescape(piece);
+    size_t n = muse_hatch_unescape(piece);
     if (!s_chat) {
         s_chat = heap_caps_malloc(CHAT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         s_chat_len = 0;
@@ -1966,15 +1964,15 @@ static void chat_line(char *piece, bool last, bool whole)
     if (err) {
         free(s_chat);
         s_chat = NULL;
-        muse_chat_console("error", err, NULL);
+        muse_hatch_console("error", err, NULL);
         return;
     }
     memcpy(s_chat + s_chat_len, piece, n);
     s_chat_len += n;
     s_chat[s_chat_len] = '\0';
-    muse_chat_console("ack", NULL, "\"bytes\":%u", (unsigned)s_chat_len);
+    muse_hatch_console("ack", NULL, "\"bytes\":%u", (unsigned)s_chat_len);
     if (last) {
-        muse_chat_text_turn(s_chat);   /* frees it */
+        muse_hatch_text_turn(s_chat);   /* frees it */
         s_chat = NULL;
     }
 }
@@ -1984,7 +1982,7 @@ static void chat_cancel(void)
 {
     free(s_chat);
     s_chat = NULL;
-    muse_chat_text_cancel();
+    muse_hatch_text_cancel();
 }
 #else
 #define CHAT_OVER_SERIAL "false"   /* no PSRAM: replies come over Link, and only short ones */
@@ -2162,7 +2160,19 @@ static void x25519_selftest_task(void *arg)
 
 static bool console_command(char *line, bool whole)
 {
-#if CONFIG_MUSE_VOICE_SESSION
+#if CONFIG_MUSE_HATCH
+    if (whole && muse_tts_console(line, !s_line_wireless)) {
+        return true;   /* >tts.url/token/voice/on/off/?/test= (muse_tts.h) */
+    }
+    if (whole && muse_ota_console(line, !s_line_wireless)) {
+        return true;   /* >ota.check/update/? (muse_ota.h) */
+    }
+    if (whole && muse_ss_console(line, !s_line_wireless)) {
+        return true;   /* >ss.server/port/password/method/on/off/?/test= (muse_ss.h) */
+    }
+    if (whole && muse_portal_console(line, !s_line_wireless)) {
+        return true;   /* >portal.user/password/on/off/?/login (muse_portal.h) */
+    }
     if (whole && muse_options_console(line)) {
         muse_state_poke();
         muse_state_set_asleep(false);
@@ -2768,13 +2778,6 @@ static bool console_command(char *line, bool whole)
     }
 #endif
     if (!strcmp(line, "status")) {
-#if CONFIG_MUSE_WAKEWORD_ENABLE
-        /* The wake word opt-in, for the web flasher's Device settings (wake.on and wake.off change it). */
-        /* The saved setting: an off that couldn't be saved shows as still on, so the flasher says it wasn't. */
-        const char *wake_word = muse_settings_wakeword_saved() ? ",\"wake_word\":true" : ",\"wake_word\":false";
-#else
-        const char *wake_word = "";
-#endif
         size_t cap = 1024;   /* long SSID, host and VM names escaped: past 512 */
         char *json = heap_caps_malloc(cap, MUSE_BIG_CAPS);
         if (json) {
@@ -2789,11 +2792,11 @@ static bool console_command(char *line, bool whole)
 #else
             const char *ble_only = "false";
 #endif
-            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s,\"ble_only\":%s,\"replies\":%s%s}\n",
-                   muse_board->name, CHAT_OVER_SERIAL, json, ble_only, replies, wake_word);
+            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s,\"ble_only\":%s,\"replies\":%s}\n",
+                   muse_board->name, CHAT_OVER_SERIAL, json, ble_only, replies);
 #else
-            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s%s}\n", muse_board->name,
-                   CHAT_OVER_SERIAL, json, wake_word);
+            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s}\n", muse_board->name,
+                   CHAT_OVER_SERIAL, json);
 #endif
             fflush(stdout);
             free(json);
@@ -3125,7 +3128,7 @@ static bool console_command(char *line, bool whole)
             char *json = cJSON_PrintUnformatted(resp);
             if (json) {
                 printf("@weather %s\n", json);
-                cJSON_free(json);
+                free(json);
             }
             cJSON_Delete(resp);
         }
@@ -3148,7 +3151,7 @@ static bool console_command(char *line, bool whole)
             char *json = cJSON_PrintUnformatted(resp);
             if (json) {
                 printf("@boot.weatherxm %s\n", json);
-                cJSON_free(json);
+                free(json);
             }
             cJSON_Delete(resp);
         }
@@ -3198,7 +3201,7 @@ static bool console_command(char *line, bool whole)
     if (strncmp(line, "chat", 4) != 0) {
         return false;
     }
-#if CONFIG_MUSE_VOICE_SESSION
+#if CONFIG_MUSE_HATCH
     if (!strcmp(line, "chat.cancel")) {
         chat_cancel();
         return true;
@@ -3211,7 +3214,7 @@ static bool console_command(char *line, bool whole)
     return false;
 #else
     (void)whole;
-    muse_chat_console("error", "THIS BOARD CAN'T CHAT OVER SERIAL", NULL);
+    muse_hatch_console("error", "THIS BOARD CAN'T CHAT OVER SERIAL", NULL);
     return true;
 #endif
 }

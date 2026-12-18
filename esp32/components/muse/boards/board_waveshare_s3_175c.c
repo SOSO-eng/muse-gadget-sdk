@@ -30,6 +30,10 @@
 #include "bsp/touch.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#if !CONFIG_MUSE_BOARD_WAVESHARE_S3_175
+#include "driver/spi_master.h"
+#include "esp_lcd_co5300.h"
+#endif
 #include "esp_check.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_lcd_panel_io.h"
@@ -141,6 +145,63 @@ static void round_area(lv_event_t *e)
     a->y2 |= 1;
 }
 
+#if !CONFIG_MUSE_BOARD_WAVESHARE_S3_175
+/*
+ * bsp_display_new(), less its 40 MHz QSPI clock: at 40 MHz a whole 466 px
+ * screen takes ~26 ms on the wire, slower than the panel's 16.8 ms refresh,
+ * so a full-screen redraw (a Settings scroll, a page swipe) can't pass
+ * ~35 fps however fast LVGL draws. The same glass on M5's StopWatch is
+ * written at 80 MHz (M5GFX's spec, board_m5stack_stopwatch.c), where the
+ * screen goes out in ~13 ms, inside one refresh. Init commands and pins are
+ * the BSP's own (waveshare/esp32_s3_touch_amoled_1_75c); only pclk differs.
+ * The 1.75 keeps the BSP's path: its pins and init table are its BSP's.
+ */
+static const co5300_lcd_init_cmd_t s_lcd_init[] = {
+    {0xFE, (uint8_t[]){0x20}, 1, 0},
+    {0x19, (uint8_t[]){0x10}, 1, 0},
+    {0x1C, (uint8_t[]){0xA0}, 1, 0},
+    {0xFE, (uint8_t[]){0x00}, 1, 0},
+    {0xC4, (uint8_t[]){0x80}, 1, 0},
+    {0x3A, (uint8_t[]){0x55}, 1, 0},
+    {0x35, (uint8_t[]){0x00}, 1, 0},
+    {0x53, (uint8_t[]){0x20}, 1, 0},
+    {0x51, (uint8_t[]){0xFF}, 1, 0},
+    {0x63, (uint8_t[]){0xFF}, 1, 0},
+    {0x2A, (uint8_t[]){0x00, 0x06, 0x01, 0xD7}, 4, 0},
+    {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xD1}, 4, 600},
+    {0x11, NULL, 0, 600},
+    {0x29, NULL, 0, 0},
+};
+
+static esp_err_t panel_new(esp_lcd_panel_handle_t *panel, esp_lcd_panel_io_handle_t *io)
+{
+    const spi_bus_config_t bus = CO5300_PANEL_BUS_QSPI_CONFIG(BSP_LCD_PCLK, BSP_LCD_DATA0, BSP_LCD_DATA1,
+                                                               BSP_LCD_DATA2, BSP_LCD_DATA3, LCD_CHUNK_BYTES);
+    ESP_RETURN_ON_ERROR(spi_bus_initialize(BSP_LCD_SPI_NUM, &bus, SPI_DMA_CH_AUTO), TAG, "spi bus");
+    esp_lcd_panel_io_spi_config_t io_cfg = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
+    io_cfg.pclk_hz = 80 * 1000 * 1000;
+    io_cfg.trans_queue_depth = CONFIG_BSP_LCD_TRANS_QUEUE_DEPTH;
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi(BSP_LCD_SPI_NUM, &io_cfg, io), TAG, "panel io");
+    co5300_vendor_config_t vendor_cfg = {
+        .init_cmds = s_lcd_init,
+        .init_cmds_size = sizeof(s_lcd_init) / sizeof(s_lcd_init[0]),
+        .flags.use_qspi_interface = 1,
+    };
+    const esp_lcd_panel_dev_config_t panel_cfg = {
+        .reset_gpio_num = BSP_LCD_RST,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
+        .vendor_config = &vendor_cfg,
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_co5300(*io, &panel_cfg, panel), TAG, "panel");
+    esp_lcd_panel_set_gap(*panel, 0x06, 0);
+    esp_lcd_panel_reset(*panel);
+    esp_lcd_panel_init(*panel);
+    esp_lcd_panel_disp_on_off(*panel, true);
+    return ESP_OK;
+}
+#endif
+
 /*
  * bsp_display_start(), less its draw buffers: the BSP's are PSRAM, and every
  * flush from them needs a fresh 46 KB internal DMA bounce buffer, which can't
@@ -157,12 +218,18 @@ static lv_display_t *display_start(lv_indev_t **touch)
     }
 
     esp_lcd_panel_handle_t panel;
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175
     const bsp_display_config_t panel_cfg = {
         .max_transfer_sz = LCD_CHUNK_BYTES,
     };
     if (bsp_display_new(&panel_cfg, &panel, &s_io) != ESP_OK) {
         return NULL;
     }
+#else
+    if (panel_new(&panel, &s_io) != ESP_OK) {
+        return NULL;
+    }
+#endif
     muse_lcd_bands_set_gap(6, 0);   /* the BSP's panel gap, for video's direct writes */
     const esp_lv_adapter_display_config_t disp_cfg = {
         .panel = panel,
@@ -182,6 +249,14 @@ static lv_display_t *display_start(lv_indev_t **touch)
     lv_display_add_event_cb(disp, round_area, LV_EVENT_INVALIDATE_AREA, NULL);
     /* Tearing effect on (V-blank only), as the 1.75C's BSP already asks. */
     esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x35 << 8), (uint8_t[]){ 0x00 }, 1);
+    /* The scan's phase on this glass, measured on the same 466x466 CO5300 on
+     * another board (muse_lcd_bands.c): bands then start behind the scan at
+     * their own first row instead of the older hold-clear search, whose
+     * conservative window often found no clear start or waited milliseconds
+     * a band. With the 80 MHz write a band keeps the scan's pace, so a
+     * full-screen redraw paces at the refresh instead of tearing or
+     * stalling. */
+    muse_lcd_bands_set_te_phase(300, "the 1.75-inch 466x466 CO5300");
     muse_lcd_bands_set_te(LCD_TE);
 
     const bsp_display_cfg_t touch_cfg = {
@@ -385,7 +460,7 @@ static const muse_board_t s_board = {
     .talk_hint = { LV_ALIGN_CENTER, 153, -129 },    /* 40 degrees above/below 3 o'clock */
     .aux_hint = { LV_ALIGN_CENTER, 153, 129 },
 #endif
-    .frame_ms = 40,
+    .frame_ms = 33,   /* face animation ~30 fps; the 80 MHz write leaves room the 40 MHz one didn't */
     .init = init,
     .display_start = display_start,
     .display_lock = display_lock,

@@ -18,3 +18,6 @@
 # Unifont.
 CONFIG_MUSE_CJK_FONT=y
 CONFIG_MUSE_CJK_FONT_NOTO=y
+
+# Built-in Shadowsocks legacy camellia-*-cfb methods.
+CONFIG_MBEDTLS_CAMELLIA_C=y

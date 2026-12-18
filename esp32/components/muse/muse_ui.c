@@ -231,8 +231,6 @@ bool muse_ui_face_active(void)
     return !muse_options_ui_open() && face_shown();
 }
 
-static bool image_held_off(void);   /* whether a shown image is held off the face right now */
-
 /* A phone's app may have the touch (muse_touch_set_shareable): the face, nothing over it. Never Settings, its
  * keyboard, the passcode or the menu. From LVGL's read. */
 static bool touch_shareable(void)
@@ -723,6 +721,7 @@ static const char *const MODE_NAMES[MUSE_MODE_COUNT] = {
 #define STRIP_ROWS 16
 #define STRIPS LV_DRAW_SW_DRAW_UNIT_CNT
 
+#define MUSE_PIXEL_MAX_PX 512   /* muse_pixel_set_size's cap */
 #define DIRTY_RECTS_MAX 8       /* with the meter and labels, well inside LVGL's 32 areas */
 #define DIRTY_MERGE_PX 2048     /* pixels that cost about one walk of the widget tree */
 
@@ -739,13 +738,7 @@ static bool s_strip_busy[STRIPS];
 static const muse_pixel_avatar_t *s_strip_pixels[STRIPS] PIXEL_UI_PSRAM;
 static muse_pixel_pose_t s_strip_pixel_pose[STRIPS] PIXEL_UI_PSRAM,s_pixel_pose PIXEL_UI_PSRAM;
 static muse_pixel_geometry_t s_pixel_geometry PIXEL_UI_PSRAM;
-static muse_pixel_playback_t s_pixel_playback PIXEL_UI_PSRAM;
 static uint32_t s_pixel_revision PIXEL_UI_PSRAM;
-static uint32_t s_pixel_happy_seq PIXEL_UI_PSRAM,s_pixel_reaction_start_ms PIXEL_UI_PSRAM;
-/* When the pose's own mode last changed (a reply waiting shows idle under speaking): its clock, not the turn's. */
-static uint32_t s_pixel_mode_since_ms PIXEL_UI_PSRAM;
-static uint8_t s_pixel_mode_plus1 PIXEL_UI_PSRAM;
-static float s_pixel_last_happy PIXEL_UI_PSRAM;
 static bool s_pixel_visible PIXEL_UI_PSRAM;
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
@@ -1137,8 +1130,8 @@ static const lv_font_t *font_pick(const lv_font_t *full, const lv_font_t *compac
 }
 
 #if CONFIG_MUSE_CJK_FONT_NOTO
-LV_FONT_DECLARE(muse_font_cjk_noto_16)
-#define CJK_FONT muse_font_cjk_noto_16
+LV_FONT_DECLARE(muse_font_cjk_noto_24)
+#define CJK_FONT muse_font_cjk_noto_24
 #elif CONFIG_MUSE_CJK_FONT
 LV_FONT_DECLARE(muse_font_cjk_16)
 #define CJK_FONT muse_font_cjk_16
@@ -1178,6 +1171,14 @@ static const lv_font_t *caption_font(void)
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
         font = lv_font_unscii_16;
+#if CONFIG_MUSE_CJK_FONT_NOTO
+        /* The Noto CJK fallback is 24 px: give its glyphs a 30 px line
+         * (baseline 24 px down) instead of unscii-16's 17 px, so caption
+         * lines neither overlap nor clip. ASCII keeps unscii-16's glyphs,
+         * bottom-aligned on the same baseline. */
+        font.line_height = 30;
+        font.base_line = 6;
+#endif
 #if CONFIG_MUSE_EMOJI
         font.fallback = &muse_font_emoji_16;
 #endif
@@ -1215,12 +1216,8 @@ static int caption_band_h(void)
 #define SMALL_BAND_W 160
 #define SMALL_BAND_Y (-34)
 #else
-/* On a round panel the band keeps every corner inside the circle, as the
- * SpotPear's hand-set numbers do for its 240 px circle: two thirds of the
- * width, raised so the band's bottom edge sits on that chord. */
-#define SMALL_BAND_W (muse_board->round ? 2 * (s_w / 3) : s_w)
-#define SMALL_BAND_Y (muse_board->round ? -(s_h - (int)(1.745f * (s_w / 2.0f))) \
-                                        : ((s_tall || s_tv) ? -30 : -3))
+#define SMALL_BAND_W s_w
+#define SMALL_BAND_Y ((s_tall || s_tv) ? -30 : -3)
 #endif
 
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT || CONFIG_MUSE_LATEST_REPLY
@@ -1868,8 +1865,15 @@ static void layout_read(int size)
         l->scale = 1;
     } else {
         l->font = caption_font();
+#if CONFIG_MUSE_CJK_FONT_NOTO
+        /* CJK glyphs are already 24 px; doubling them would make 48 px
+         * letters and a page of a few characters. Read at 1x instead,
+         * in a wider column (max_cols below). */
+        l->scale = 1;
+#else
         /* Rim hints fix a narrow reading column; doubled letters wouldn't fit it. */
         l->scale = s_w >= 400 && !muse_board->rim_controls ? 2 : 1;
+#endif
     }
     int ring_in = s_ring_in, top = s_read_top;
     int cw = lv_font_get_glyph_width(l->font, 'M', ' ') * l->scale;
@@ -1878,7 +1882,11 @@ static void layout_read(int size)
     /* The widest page isn't the biggest: a round screen narrows towards the bottom. */
     /* Keep read replies in a central column clear of dedicated rim hints:
      * 13 of unscii-16's cells wide, at every size. */
+#if CONFIG_MUSE_CJK_FONT_NOTO
+    int max_cols = muse_board->rim_controls ? 13 * 16 / cw : 44;
+#else
     int max_cols = muse_board->rim_controls ? 13 * 16 / cw : 24;
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     max_cols = s_w / cw;   /* columns of its widest letter: the page fills the screen's width */
 #endif
@@ -1927,7 +1935,12 @@ static void build_answer(lv_obj_t *face, int ring_in)
     l->align = LV_TEXT_ALIGN_CENTER;
     int h = 3 * pitch - CAPTION_LINE_SPACE;
     int art_bottom = l->y + l->px / 2 - ART_BLANK_ROWS * cell;
+#if CONFIG_MUSE_CJK_FONT_NOTO
+    /* 24 px CJK: a wider heard band, twelve hanzi a line instead of ten. */
+    set_reply_box(l, 288 / cw, 3, reply_bottom(288, ring_in) - h, cw, pitch);
+#else
     set_reply_box(l, CAPTION_W / cw, 3, reply_bottom(CAPTION_W, ring_in) - h, cw, pitch);
+#endif
     for (int c = 24; c > l->cols; c--) {   /* wider if it still clears Muse */
         int top = reply_bottom(c * cw, ring_in) - h;
         if (top >= art_bottom + 6 && fits_across(c * cw, top, ring_in)) {
@@ -3289,7 +3302,7 @@ static void build_overlays(void)
     lv_label_set_text(s_notify_footer, "Tap to dismiss");
 #endif
 
-#if CONFIG_MUSE_VOICE_SESSION
+#if CONFIG_MUSE_HATCH
     /* Answers go out through the voice task, which display-only boards don't run. */
     if (muse_board->touch && (muse_board->audio_init || muse_board->mic_init))
         muse_options_ui_start(s_w, s_h, muse_board->round, caption_font());
@@ -3579,8 +3592,8 @@ static void update_chrome(float now)
         }
     }
     s_idle_name = idle_name(w.state);
-    muse_chat_status_t h;
-    muse_chat_status(&h);
+    muse_hatch_status_t h;
+    muse_hatch_status(&h);
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
     /*
      * On Wi-Fi, Ready also needs Muse: a VM the gateway can't reach (a 502
@@ -3589,9 +3602,9 @@ static void update_chrome(float now)
      */
     static bool s_vm_unreachable;
     if (w.state == MUSE_WIFI_CONNECTED) {
-        if (h.state == MUSE_CHAT_UNREACHABLE) {
+        if (h.state == MUSE_HATCH_UNREACHABLE) {
             s_vm_unreachable = true;
-        } else if (h.state != MUSE_CHAT_TESTING) {
+        } else if (h.state != MUSE_HATCH_TESTING) {
             s_vm_unreachable = false;
         }
         if (s_vm_unreachable) s_idle_name = "Can't reach Muse";
@@ -3644,7 +3657,7 @@ static void update_chrome(float now)
 
     /* Paired, the name has done its job (picking this one out in the Muse
      * app) and the speaker button has replies to mute. */
-    bool paired = h.state != MUSE_CHAT_NOT_SET;
+    bool paired = h.state != MUSE_HATCH_NOT_SET;
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
     /* A BLE-only gadget never pairs with Muse itself: a client's session stands in. */
     paired = link >= MG_LINK_SESSION;
@@ -3863,12 +3876,6 @@ static void update_chrome(float now)
             .paired = paired,
             .token = muse_link_token_stored(),
             .talks = mic,
-            .on_show = (!s_tv || lv_obj_get_scroll_x(s_tv) == lv_obj_get_x(s_face)) &&
-                       !muse_passcode_ui_covering() && !muse_options_ui_open() &&
-#if CONFIG_MUSE_APP_VIEW
-                       !muse_app_view_is_open() &&
-#endif
-                       !(s_image_dsc.data && !image_held_off()),
             .name = b.name,
         };
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
@@ -4008,7 +4015,7 @@ static void update_status(muse_mode_t mode, float now)
     /* Muse's own status in place of Ready while no turn (or call) runs, so a
      * request from the phone or a scheduled task shows here too: the
      * server's label when it sent one, in the owner's language. */
-    bool presence_changed = muse_state_presence(&s_presence, s_presence_text, sizeof(s_presence_text), &s_presence_version);
+    muse_state_presence(&s_presence, s_presence_text, sizeof(s_presence_text), &s_presence_version);
     muse_presence_t presence = mode == MUSE_MODE_IDLE && name == MODE_NAMES[MUSE_MODE_IDLE]
                                    ? s_presence : MUSE_PRESENCE_UNKNOWN;
     if (presence == MUSE_PRESENCE_BUSY) {
@@ -4022,7 +4029,7 @@ static void update_status(muse_mode_t mode, float now)
         name = "Out of credits";
         accent = COLOR_NO_CREDITS;
     }
-    bool server_text = presence > MUSE_PRESENCE_IDLE && presence != MUSE_PRESENCE_BUSY && s_presence_text[0];
+    bool server_text = presence > MUSE_PRESENCE_IDLE && s_presence_text[0];
     if (server_text) name = s_presence_text;
 
     if (name != s_shown_name || (server_text && s_presence_version != s_shown_presence_version)) {
@@ -4188,33 +4195,8 @@ static void update_status(muse_mode_t mode, float now)
         set_answer(answer);
         fresh = true;   /* the caption moves between labels */
     }
-    /* Activity is a caption below Muse, rather than a long header above it.
-     * It covers only what was on the line when it began (the stored reply
-     * caption, which returns when Muse finishes or the subscription
-     * disconnects); anything written while it shows - a board's own warning,
-     * a hint, a reply, review - takes the line at once. */
-    static bool was_activity;
-    static bool s_covering;             /* activity covers (or covered) the line this busy phase */
-    static uint32_t s_covered_writes;   /* the caption write count it covers (a repeated write is news) */
-    bool busy_line = presence == MUSE_PRESENCE_BUSY && !s_home && answer < 0 &&
-                     !muse_passcode_ui_locked_face() && !muse_state_hint_pending() &&
-                     !muse_state_caption_is_owned();
-    if (!busy_line) {
-        s_covering = false;
-    } else if (!s_covering) {
-        s_covering = true;
-        s_covered_writes = muse_state_caption_writes();
-    }
-    bool activity = busy_line && (!caption[0] || muse_state_caption_writes() == s_covered_writes);
-    if (activity) shown = s_presence_text[0] ? s_presence_text : muse_lang_status("Working");
-    if (activity != was_activity || (activity && presence_changed)) fresh = true;
-    was_activity = activity;
-    if (shown == caption && caption[0] && !muse_options_ui_open() && !muse_passcode_ui_covering()) {
-        muse_state_caption_shown();   /* the line is the caption's (on either label): a pending hint's stay runs */
-    }
     if (fresh) {
         lv_obj_t *lbl = answer >= 0 ? s_reply_lbl : s_caption_lbl;
-        muse_theme_set_style_text_color(lbl, lv_color_hex(activity ? accent : COLOR_CAPTION), 0);
         if (answer >= 0) lv_obj_set_style_text_font(lbl, s_answers[answer].font, 0);
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT
         if (s_long) {
@@ -4446,14 +4428,11 @@ static void volume_watch(void)
     }
     if (muse_board->audio_init) {
         int v = muse_settings_speaker_on() ? muse_settings_volume() : 0;
-        char caption[96];
         if (v) {
-            snprintf(caption, sizeof(caption), muse_lang_message("%s: %d%%"), by, v);
+            muse_state_set_caption("%s: %d%%", by, v);
         } else {
-            snprintf(caption, sizeof(caption), muse_lang_message("%s: muted"), by);
+            muse_state_set_caption("%s: muted", by);
         }
-        /* A local notification takes the caption briefly, then research can resume. */
-        muse_state_set_hint(caption);
         ESP_LOGI(TAG, "volume %d%% (%s): on the caption line", v, by);
     }
 }
@@ -4600,38 +4579,17 @@ static void frame_tick_body(void)
     bool pixel_drawn=false;
     const muse_pixel_avatar_t *pixel=muse_pixel_avatar_acquire();
     if(pixel) {
-        uint32_t pixel_now=(uint32_t)(esp_timer_get_time()/1000);
-        uint32_t happy_seq=muse_state_happy_seq();
-        if(happy_seq!=s_pixel_happy_seq || pose.happy>s_pixel_last_happy+0.1f) {
-            s_pixel_happy_seq=happy_seq;s_pixel_reaction_start_ms=pixel_now;
-        }
-        s_pixel_last_happy=pose.happy;
-        if(s_pixel_mode_plus1!=(uint8_t)pose.mode+1) {s_pixel_mode_plus1=(uint8_t)pose.mode+1;s_pixel_mode_since_ms=pixel_now;}
-        uint32_t mode_ms=(uint32_t)(pose.mode_t<0?0:(uint64_t)(pose.mode_t*1000.0f));
-        if(mode_ms>pixel_now-s_pixel_mode_since_ms)mode_ms=pixel_now-s_pixel_mode_since_ms;
         muse_pixel_pose_t p={
-            .time_ms=pixel_now,
+            .time_ms=(uint32_t)(esp_timer_get_time()/1000),
             .happy=(uint16_t)(pose.happy<0?0:pose.happy>1?1000:pose.happy*1000),
             .level=(uint16_t)(pose.level<0?0:pose.level>1?1000:pose.level*1000),
             .mode=(uint8_t)pose.mode,
             .working=pose.working>0,
             .reply_has_audio=muse_voice_in_call(),
-            .tap=pose.happy>0.01f && pixel_now-s_pixel_reaction_start_ms<850,
-            .mode_ms=mode_ms,   /* a clip that resumes after a gap (speaking) starts again, not at its end */
-            .reaction_ms=pixel_now-s_pixel_reaction_start_ms,
-            .reaction_seq=happy_seq,
         };
-        bool animation_changed=false;
-        if(pixel->pack.format==2) {
-            if(!s_pixel_visible)s_pixel_playback.initialized=false;
-            animation_changed=muse_pixel_playback_update(&pixel->pack,pixel->revision,&p,pixel_now,&s_pixel_playback);
-            p.action=s_pixel_playback.action;p.frame=s_pixel_playback.frame;
-        } else {
-            s_pixel_playback.initialized=false;
-        }
         muse_pixel_geometry_t g;
         if(muse_pixel_geometry(&pixel->pack,s_muse_src.header.w,&p,&g)) {
-            if(animation_changed || !s_pixel_visible || pixel->revision!=s_pixel_revision ||
+            if(!s_pixel_visible || pixel->revision!=s_pixel_revision ||
                g.width!=s_pixel_geometry.width || g.height!=s_pixel_geometry.height ||
                g.left!=s_pixel_geometry.left || g.top!=s_pixel_geometry.top ||
                g.tint!=s_pixel_geometry.tint || g.tint_amount!=s_pixel_geometry.tint_amount) {
@@ -4642,7 +4600,7 @@ static void frame_tick_body(void)
         }
         muse_pixel_avatar_release(pixel);
     } else if(s_pixel_visible) {
-        s_pixel_visible=false;s_pixel_playback.initialized=false;s_cells_valid=false;lv_obj_invalidate(s_canvas);
+        s_pixel_visible=false;s_cells_valid=false;lv_obj_invalidate(s_canvas);
 #if CONFIG_MUSE_AVATAR_SYNC
         s_avatar_visible=false;
 #endif
@@ -4738,24 +4696,6 @@ static void frame_tick(lv_timer_t *timer)
 #endif
 }
 
-/* Every picture here is pixels this firmware decoded (the face, display.draw_file and draw_url, the camera, an
- * app's images and canvases), never a file for LVGL. LVGL's own PNG and JPEG decoders (LV_USE_LODEPNG, which the
- * apps overlay turns on for decode_png in muse_apps_ui.c, and LV_USE_TJPGD) take any image whose data starts with
- * a PNG or JPEG signature for a file, whatever its colour format says, and decode those bytes unchecked: a picture
- * whose first pixels spell one would be decoded as a file. Taken out once LVGL is up, before anything is drawn. */
-static void lvgl_file_decoders_out(void)
-{
-    lv_image_decoder_t *d = lv_image_decoder_get_next(NULL);
-    while (d) {
-        lv_image_decoder_t *next = lv_image_decoder_get_next(d);
-        if (d->name && (!strcmp(d->name, "LODEPNG") || !strcmp(d->name, "TJPGD"))) {
-            ESP_LOGI(TAG, "LVGL's %s decoder is off: pictures are pixels, never files", d->name);
-            lv_image_decoder_delete(d);
-        }
-        d = next;
-    }
-}
-
 esp_err_t muse_ui_start(void)
 {
     muse_link_set_prompt_ui();   /* the pairing card draws Link's prompt: each one arms at its first showing */
@@ -4781,9 +4721,6 @@ esp_err_t muse_ui_start(void)
     }
     if (s_canvas_px > s_w) {
         s_canvas_px = s_w / MUSE_PX_W * MUSE_PX_W;
-    }
-    if (s_canvas_px > MUSE_PIXEL_MAX_PX) {
-        s_canvas_px = MUSE_PIXEL_MAX_PX;   /* the largest the renderer draws (muse_pixel.h) */
     }
     s_dy = (s_h - 466) / 2;
     if (!s_small && muse_board->round && s_dy < 0) {
@@ -4821,7 +4758,6 @@ esp_err_t muse_ui_start(void)
 
     s_image_mutex = xSemaphoreCreateMutex();
     muse_board->display_lock(-1);
-    lvgl_file_decoders_out();
     /* Under the lock: LVGL's task already reads touch. */
     if (muse_board->set_rotation && muse_board->set_rotation(muse_settings_rotation())) {
         s_rotation = muse_settings_rotation();

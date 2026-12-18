@@ -104,6 +104,7 @@ static const char *TAG = "link.muse";
 #define KEEP_RELOAD     BIT3    // Link may have changed the saved networks
 #define KEEP_PROXY      BIT5    // persist a per-network proxy on the keeper
 #define KEEP_FORGET     BIT4    // forget the networks marked in s_saved
+#define KEEP_JOIN_SAVED BIT6    // switch to s_join_saved_ssid with its stored password
 
 #define CONNECT_TIMEOUT_MS 20000
 #define RETRY_MIN_US (5LL * 1000 * 1000)
@@ -155,6 +156,8 @@ EXT_RAM_BSS_ATTR static network_proxy_config_t s_proxy_next;
 static volatile bool s_editing;
 static unsigned s_edit_setup_gen;   // the setup the oldest unwritten change was made under
 static volatile bool s_chosen;  // s_ssid was just chosen: join it, not whichever is nearest
+static char s_join_saved_ssid[MUSE_SSID_MAX + 1];  // KEEP_JOIN_SAVED: switch to this saved network
+static volatile bool s_join_saved_pending;
 static volatile bool s_away;    // no saved network showed up in the last scan
 
 static muse_wifi_ap_t s_aps[SCAN_MAX];
@@ -204,7 +207,7 @@ static bool load_creds(void) {
     }
     portEXIT_CRITICAL(&s_lock);
     if (saved) { network_proxy_wipe(saved, sizeof(s_saved)); free(saved); }
-    network_proxy_wipe(pass, sizeof(pass));
+    memset(pass, 0, sizeof(pass));
     s_linked = config_is_provisioned();
     return changed;
 }
@@ -403,6 +406,59 @@ static void op_wifi_forget(const char *ssid) {
     if (found) keeper_kick(KEEP_FORGET);
 }
 
+// Queue a switch to a saved network. The password stays in NVS, which only
+// the keeper (internal-RAM stack) may read, so this just records the name.
+static bool op_wifi_join_saved(const char *ssid) {
+    if (!ssid || !ssid[0]) return false;
+    portENTER_CRITICAL(&s_lock);
+    strlcpy(s_join_saved_ssid, ssid, sizeof(s_join_saved_ssid));
+    s_join_saved_pending = true;
+    portEXIT_CRITICAL(&s_lock);
+    keeper_kick(KEEP_JOIN_SAVED);
+    return true;
+}
+
+// Keeper side of op_wifi_join_saved(): look the stored password up and take
+// the same path as picking the network and re-typing it (op_wifi_set marks
+// it chosen, so the keeper joins it first instead of the strongest nearby).
+static void join_saved(void) {
+    char ssid[MUSE_SSID_MAX + 1];
+    portENTER_CRITICAL(&s_lock);
+    strlcpy(ssid, s_join_saved_ssid, sizeof(ssid));
+    s_join_saved_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+    if (!ssid[0]) return;
+    wifi_ap_record_t ap;
+    if (wifi_mgr_is_connected() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK &&
+        strcmp((const char *)ap.ssid, ssid) == 0) {
+        ESP_LOGI(TAG, "already on %s; not switching", ssid);
+        return;
+    }
+    wifi_known_list_t *list = malloc(sizeof(*list));
+    char pass[MUSE_PASS_MAX + 1] = {0};
+    bool found = false;
+    if (list) {
+        int n = wifi_known_load(list);
+        for (int i = 0; i < n; i++) {
+            if (strcmp(list->nets[i].ssid, ssid) == 0) {
+                strlcpy(pass, list->nets[i].password, sizeof(pass));
+                found = true;
+                break;
+            }
+        }
+        wifi_known_wipe(list);
+        free(list);
+    }
+    if (!found) {
+        ESP_LOGW(TAG, "switch to %s: not a saved network", ssid);
+        set_fail("Network not saved");
+        return;
+    }
+    ESP_LOGI(TAG, "switching to saved network %s", ssid);
+    op_wifi_set(ssid, pass);
+    memset(pass, 0, sizeof(pass));
+}
+
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE   // the Wi-Fi scan (BLE-only builds refuse it: op_wifi_scan)
 // Whether ssid is a saved network. Call with s_lock held.
 static bool saved_locked(const char *ssid) {
@@ -482,11 +538,11 @@ static bool op_ble_started(void) {
     return ble_server_is_started();
 }
 
-static bool op_vm_linked(void) {
+static bool op_hatch_linked(void) {
     return s_linked;
 }
 
-static bool op_vm_credentials(const char *want_vm, char *vm_id, size_t id_cap, char *vm_name, size_t name_cap,
+static bool op_hatch_vm(const char *want_vm, char *vm_id, size_t id_cap, char *vm_name, size_t name_cap,
                         char **vm_token, char *host, size_t host_cap, muse_device_auth_t *auth) {
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
     // BLE only: its one caller, the Muse session's VM lookup, never runs (no
@@ -496,7 +552,7 @@ static bool op_vm_credentials(const char *want_vm, char *vm_id, size_t id_cap, c
     *auth = (muse_device_auth_t){ .mode = MUSE_DEVICE_AUTH_KEYLESS };   // set even on failure (muse_link.h)
     return false;
 #else
-    return s_linked && app_vm_credentials(want_vm, vm_id, id_cap, vm_name, name_cap, vm_token,
+    return s_linked && app_hatch_vm_credentials(want_vm, vm_id, id_cap, vm_name, name_cap, vm_token,
                                                 host, host_cap, auth);
 #endif
 }
@@ -546,7 +602,7 @@ static const muse_link_ops_t s_ops = {
     .wifi_scan_results = op_wifi_scan_results,
     .ble_apply = op_ble_apply,
     .ble_started = op_ble_started,
-    .vm_linked = op_vm_linked,
+    .hatch_linked = op_hatch_linked,
     .token_stored = config_is_provisioned,   // the device token Link setup stored (else "Not set up")
     .set_up_or_unreadable = config_set_up_or_unreadable,
     .setup_gate_take = app_setup_gate_take,
@@ -555,7 +611,7 @@ static const muse_link_ops_t s_ops = {
     .sdk_token_set = op_sdk_token_set,
     .sdk_token_changed = op_sdk_token_changed,
     .sdk_token_fp = op_sdk_token_fp,
-    .vm_credentials = op_vm_credentials,
+    .hatch_vm = op_hatch_vm,
     .talk_press = op_talk_press,
     .confirm_dismiss = app_dismiss_pairing_prompt,
     .reset_setup = op_reset_setup,
@@ -571,6 +627,7 @@ static const muse_link_ops_t s_ops = {
     .ble_quiet = ble_server_set_quiet,
     .wifi_saved = op_wifi_saved,
     .wifi_forget = op_wifi_forget,
+    .wifi_join_saved = op_wifi_join_saved,
     .wifi_proxy_get = op_wifi_proxy_get,
     .wifi_proxy_set = op_wifi_proxy_set,
 #if CONFIG_MUSE_SESSION_IMAGE
@@ -635,7 +692,7 @@ static bool save_saved(uint32_t pending, int64_t *next_try) {
         // Link's boot scan may have seen it where Muse's list hadn't.
         app_wifi_set_credentials(ssid, pass, hidden && !wifi_mgr_cached_scan_has(ssid));
     }
-    network_proxy_wipe(pass, sizeof(pass));
+    memset(pass, 0, sizeof(pass));
     if (n_gone) {
         wifi_ap_record_t ap;
         bool on = wifi_mgr_is_connected() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
@@ -724,6 +781,7 @@ static void keeper_task(void *arg) {
     stack_monitor_t stack = STACK_MONITOR_INIT;
 
     for (;;) {
+        if (pending & KEEP_JOIN_SAVED) join_saved();
         if ((pending & (KEEP_SAVE | KEEP_FORGET)) && !save_saved(pending, &next_try)) {
             retry = pending & (KEEP_SAVE | KEEP_FORGET);
         } else if (pending & (KEEP_SAVE | KEEP_FORGET)) {

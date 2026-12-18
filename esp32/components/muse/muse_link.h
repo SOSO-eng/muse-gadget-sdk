@@ -80,7 +80,7 @@ typedef struct {
     int (*wifi_scan_results)(muse_wifi_ap_t *out, int max, uint32_t *gen);
     void (*ble_apply)(void);                      /* BLE phone setup setting changed */
     bool (*ble_started)(void);
-    bool (*vm_linked)(void);                   /* paired to a Muse account */
+    bool (*hatch_linked)(void);                   /* paired to a Muse account */
     bool (*token_stored)(void);                   /* a device token is stored (set up), read fresh */
     /* Set up, read fresh and failing closed (Link setup's marker or device token, or either unreadable): what
      * Muse's phone setup gates its Wi-Fi and account writes on. */
@@ -98,7 +98,7 @@ typedef struct {
      * host gets the server the device's control session dials, the only one that
      * may receive device credentials; false when it does not fit host_cap.
      * *auth says how to authenticate there; it is set even when this fails. */
-    bool (*vm_credentials)(const char *want_vm, char *vm_id, size_t id_cap, char *vm_name, size_t name_cap,
+    bool (*hatch_vm)(const char *want_vm, char *vm_id, size_t id_cap, char *vm_name, size_t name_cap,
                      char **vm_token, char *host, size_t host_cap, muse_device_auth_t *auth);
     /* A press that began after pressed_after_us (esp_timer's clock). true: Link
      * used it (a pairing waits for a press, which confirms it if it began after
@@ -127,6 +127,7 @@ typedef struct {
     int (*wifi_proxy_get)(const char *ssid, network_proxy_config_t *out);
     bool (*wifi_proxy_set)(const char *ssid, const network_proxy_config_t *proxy);
     void (*wifi_forget)(const char *ssid);        /* one saved network; empty forgets them all */
+    bool (*wifi_join_saved)(const char *ssid);    /* switch to a saved network, stored password */
     /* Developer > Tests > Ask Muse for an image (main/session_image.h); NULL
      * where the gadget has no such test. From the LVGL task. */
     bool (*image_ask)(char *why, size_t why_cap); /* false with the reason */
@@ -154,7 +155,7 @@ void muse_link_set_state(muse_link_state_t state);
 muse_link_state_t muse_link_state(void);
 const char *muse_link_state_name(muse_link_state_t state);
 
-bool muse_link_vm_linked(void);
+bool muse_link_hatch_linked(void);
 /* A device token is stored: the gadget has been set up with the Muse app
  * (cached, refreshed at most every 2 s; else the home says "Not set up"). */
 bool muse_link_token_stored(void);
@@ -174,14 +175,8 @@ bool muse_link_sdk_token_changed(void);
  * its characters: screenshots end up in transcripts. */
 #define MUSE_LINK_FP_HEX 9
 bool muse_link_sdk_token_fp(unsigned *len, char hex[MUSE_LINK_FP_HEX]);
-bool muse_link_vm_credentials(const char *want_vm, char *vm_id, size_t id_cap, char *vm_name, size_t name_cap,
+bool muse_link_hatch_vm(const char *want_vm, char *vm_id, size_t id_cap, char *vm_name, size_t name_cap,
                         char **vm_token, char *host, size_t host_cap, muse_device_auth_t *auth);
-/* A press handed to muse_link_confirm_press() began less than this long ago:
- * Home Link takes it as having begun no earlier. A board's poll_buttons
- * reports a talk key's fresh edge within it of its start. A press it reports
- * only once a hold passes its threshold (MUSE_BTN_TALK_HELD) goes by where it
- * went down instead: its down_seq against the prompt's. */
-#define MUSE_LINK_PRESS_SETTLE_MS 250
 /* A talk-key press, now; true: Link used it. On a Muse Gadget one press
  * confirms a first setup if it went down after the prompt showed (down_seq,
  * muse_link_prompt_seq); on a set-up gadget the talk key

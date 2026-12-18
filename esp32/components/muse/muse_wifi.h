@@ -86,3 +86,7 @@ int muse_wifi_scan_results(muse_wifi_ap_t *out, int max, uint32_t *gen);
 int muse_wifi_saved(muse_wifi_saved_t *out, int max);
 /* Forgets one saved network, disconnecting first if it's the one in use. */
 void muse_wifi_forget(const char *ssid);
+/* Switches to a saved network with its stored password (no re-entry).
+ * Queued to the keeper, which reads the password from NVS; false if the
+ * request couldn't be queued. Progress shows in muse_wifi_status(). */
+bool muse_wifi_join_saved(const char *ssid);

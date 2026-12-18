@@ -78,7 +78,6 @@ static const muse_lang_entry_t MESSAGES[] = {
     { "No Wi-Fi", "Không có Wi-Fi" },
     { "Can't reach Muse", "Không kết nối được Muse" },
     { "Didn't catch that", "Chưa nghe rõ, nói lại nhé" },
-    { "Missed that. Say it again.", "Chưa nghe rõ, nói lại nhé" },
     { "Audio didn't start", "Lỗi khởi động âm thanh" },
     /* Notes saved to send later */
     { "Couldn't save the note", "Không lưu được tin nhắn" },
@@ -280,7 +279,6 @@ static const muse_lang_entry_t MESSAGES[] = {
     { "NO REPLY FROM MUSE", "O MUSE NÃO RESPONDEU" },
     { "DIDN'T CATCH THAT", "NÃO ENTENDI, FALE DE NOVO" },
     { "Didn't catch that", "NÃO ENTENDI, FALE DE NOVO" },
-    { "Missed that. Say it again.", "NÃO ENTENDI, FALE DE NOVO" },
     { "MUSE STOPPED LISTENING", "O MUSE PAROU DE OUVIR" },
     { "MUSE COULDN'T LISTEN", "O MUSE NÃO CONSEGUIU OUVIR" },
     { "MUSE DIDN'T TAKE IT", "O MUSE NÃO RECEBEU" },
@@ -628,8 +626,8 @@ LV_FONT_DECLARE(muse_font_latin_16)
 #endif
 
 #if CONFIG_MUSE_CJK_FONT_NOTO
-LV_FONT_DECLARE(muse_font_cjk_noto_16)
-#define LABEL_CJK_FONT muse_font_cjk_noto_16
+LV_FONT_DECLARE(muse_font_cjk_noto_24)
+#define LABEL_CJK_FONT muse_font_cjk_noto_24
 #elif CONFIG_MUSE_CJK_FONT
 LV_FONT_DECLARE(muse_font_cjk_16)
 #define LABEL_CJK_FONT muse_font_cjk_16
@@ -645,6 +643,12 @@ const lv_font_t *muse_lang_label_font(const char *text, const lv_font_t *plain)
         static lv_font_t cjk_fb;
         if (!cjk_fb.get_glyph_dsc) {
             cjk_fb = LABEL_CJK_FONT;
+#if CONFIG_MUSE_CJK_FONT_NOTO
+            /* 24 px glyphs on a 30 px line, as in muse_ui.c's captions,
+             * not the font's own 46 px line height. */
+            cjk_fb.line_height = 30;
+            cjk_fb.base_line = 6;
+#endif
 #if CONFIG_MUSE_LATIN_FONT
             cjk_fb.fallback = &muse_font_latin_16;
 #else

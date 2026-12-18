@@ -29,7 +29,14 @@ void network_proxy_set_active(const network_proxy_config_t *p) {
     portEXIT_CRITICAL(&s_lock);
 }
 
+/* Optional built-in Shadowsocks relay (muse_ss.c in the badge build):
+ * when active it replaces the per-network proxy with a loopback SOCKS5
+ * relay for every consumer of the active proxy. Weak so this component
+ * keeps no link dependency on the muse component. */
+__attribute__((weak)) bool muse_ss_proxy_override(network_proxy_config_t *out);
+
 void network_proxy_get_active(network_proxy_config_t *out) {
+    if (muse_ss_proxy_override && muse_ss_proxy_override(out)) return;
     portENTER_CRITICAL(&s_lock);
     *out = s_active;
     portEXIT_CRITICAL(&s_lock);
