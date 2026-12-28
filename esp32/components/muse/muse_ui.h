@@ -28,6 +28,9 @@
  * settings one swipe left, and optional Latest reply one swipe right. Also owns screen sleep and brightness.
  */
 esp_err_t muse_ui_start(void);
+/* V1.0.37: ms since the LVGL frame tick last ran (0 before start);
+ * the hang monitor's UI heartbeat. Any task. */
+uint32_t muse_ui_heartbeat_ms(void);
 /* What's on screen, for the bench: "face", "settings", "settings/sleep",
  * "menu", "image". Under the display lock. */
 void muse_ui_page_name(char *buf, size_t n);
@@ -75,6 +78,9 @@ void muse_ui_show_face(void);
 void muse_ui_cards_changed(void);
 /* Settings sub-pages turn off the tile swipe so they can use horizontal gestures. */
 void muse_ui_set_swipe_enabled(bool enabled);
+/* V1.0.1: on a right-swipe sequence page, the right swipe advances the
+ * sequence instead of going back (Settings asks before its back gesture). */
+bool muse_ui_seq_owns_right_swipe(void);
 /* Temporarily applies a brightness while a slider is dragged; < 0 ends the preview without writing the panel (the
  * screen's own level returns with its next lit frame, so a dark screen stays dark). */
 void muse_ui_preview_brightness(int pct);

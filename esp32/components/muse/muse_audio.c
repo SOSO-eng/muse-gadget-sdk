@@ -58,6 +58,12 @@ static int64_t s_short_logged_us;   /* each refused open logs, at most once in 1
 /* Opening, closing and the volume and gain setters, which other tasks call:
  * with a board-switched codec supply, none may reach a codec mid-switch. */
 static SemaphoreHandle_t s_lock;
+/* V1.0.18: one writer at a time into s_out_stereo / the speech chain.
+ * The poker worker and the voice task both call muse_audio_write;
+ * without this they interleaved into the shared stereo buffer (and
+ * the codec) chunk by chunk. Held per call -- callers write in
+ * <=20 ms chunks, so a talk turn waits at most one chunk. */
+static SemaphoreHandle_t s_write_lock;
 static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
 static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
 static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
@@ -276,6 +282,8 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
 {
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "audio lock");
+    s_write_lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_write_lock, ESP_ERR_NO_MEM, TAG, "audio write lock");
     esp_err_t err;
     if (muse_board->mic_init) {
         err = muse_board->mic_init();
@@ -634,7 +642,7 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
     return ESP_OK;
 }
 
-esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
+static esp_err_t audio_write_locked(const int16_t *mono, size_t frames)
 {
     if (!s_chain || !frames) {
         return muse_audio_write_chained(mono, frames);
@@ -654,6 +662,18 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
         frames -= n;
     }
     s_chain_us = esp_timer_get_time();
+    return err;
+}
+
+esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
+{
+    if (s_write_lock) {
+        xSemaphoreTake(s_write_lock, portMAX_DELAY);
+    }
+    esp_err_t err = audio_write_locked(mono, frames);
+    if (s_write_lock) {
+        xSemaphoreGive(s_write_lock);
+    }
     return err;
 }
 

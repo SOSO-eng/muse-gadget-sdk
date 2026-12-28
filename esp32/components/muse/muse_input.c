@@ -70,6 +70,7 @@
 #endif
 #if CONFIG_MUSE_HATCH
 #include "muse_tts.h"
+#include "muse_crashlog.h"
 #include "muse_ota.h"
 #include "muse_ss.h"
 #include "muse_portal.h"
@@ -311,7 +312,7 @@ static const char *TAG = "muse_input";
 #define NAP_WAIT_MS 10000      /* ... and Wi-Fi napping */
 #define POWER_MS 2000          /* refresh battery */
 #define REST_POWER_MS 10000    /* ... while paused */
-#define WIFI_NAP_MS (2 * 60 * 1000)   /* low power this long: Wi-Fi off until it ends */
+/* V1.0.30: dark keep-connected window from Settings > Wi-Fi slider (2/5/10/15/30 min, default 2). */
 #define DOUBLE_TICKS 35        /* 350 ms: a second aux press within this toggles phone setup */
 
 #define GOODBYE_MS 1500        /* let the goodbye animation play */
@@ -478,6 +479,22 @@ static void restart(void)
     muse_restart_soon(MUSE_RESTART_CONSOLE);   /* a planned restart, marked as one, off the input task's stack */
 }
 
+/* V1.0.39: the one wake path. muse_state calls this on every
+ * asleep->awake transition, so a direct muse_state_set_asleep(false)
+ * (UI, voice, call, update card...) also wakes the input task out of
+ * its nap wait and kicks Wi-Fi at once, instead of waiting for the
+ * next nap poll (up to 10 s) to notice. Cheap, any task. */
+static void on_wake(void)
+{
+    muse_crashlog_event("wake");
+    if (s_input) {
+        xTaskNotifyGive(s_input);   /* out of wait_buttons() */
+    }
+    if (!muse_wifi_connected()) {
+        muse_wifi_apply();   /* retry now, not after the backoff */
+    }
+}
+
 static void set_asleep(bool asleep, const char *why)
 {
     if (asleep && NOTE_TOGGLED()) {
@@ -494,9 +511,7 @@ static void set_asleep(bool asleep, const char *why)
         if (s_input) {
             xTaskNotifyGive(s_input);   /* out of wait_buttons() */
         }
-        if (!asleep && !muse_wifi_connected()) {
-            muse_wifi_apply();   /* the screen says reconnecting: don't sit out the backoff */
-        }
+        /* Waking kicks Wi-Fi via on_wake() (muse_state wake listener). */
     }
 }
 
@@ -1218,7 +1233,8 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         muse_state_set_as_if_battery(false);
     }
     bool nap = paused && !muse_voice_notes_waiting()
-               && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
+               && (s_nap_now || (s_cpu_low && now - low_since >=
+                       pdMS_TO_TICKS(muse_settings_keep_conn_min() * 60 * 1000)));
     if (nap != napping) {
         napping = nap;
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
@@ -2166,6 +2182,16 @@ static bool console_command(char *line, bool whole)
     }
     if (whole && muse_ota_console(line, !s_line_wireless)) {
         return true;   /* >ota.check/update/? (muse_ota.h) */
+    }
+    if (whole && !strcmp(line, "crashlog")) {
+        muse_crashlog_print();   /* V1.0.19: full crash context to serial */
+        return true;
+    }
+    if (whole && !strcmp(line, "crashlog.clear")) {
+        muse_crashlog_clear();
+        printf("@crashlog cleared\n");
+        fflush(stdout);
+        return true;
     }
     if (whole && muse_ss_console(line, !s_line_wireless)) {
         return true;   /* >ss.server/port/password/method/on/off/?/test= (muse_ss.h) */
@@ -3385,6 +3411,7 @@ void muse_input_set_console_hook(bool (*hook)(const char *line))
 
 esp_err_t muse_input_start(QueueHandle_t queue)
 {
+    muse_state_set_wake_listener(on_wake);   /* V1.0.39 */
     s_queue = queue;
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     s_post = xQueueCreateStatic(CONSOLE_POST_LINES, CONSOLE_POST_LEN, s_post_buf, &s_post_q);

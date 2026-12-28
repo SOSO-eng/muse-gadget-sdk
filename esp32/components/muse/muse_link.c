@@ -406,9 +406,9 @@ static wifi_ps_type_t power_ps(void)
     muse_wifi_power_t level = s_power_level;
     bool held = s_awake_holds > 0;
     portEXIT_CRITICAL(&s_power_lock);
-    /* Resting, the radio wakes for every tenth beacon (the listen interval
-     * wifi_mgr joins with, about 1 s), not every DTIM; replies can wait that
-     * long. */
+    /* Resting, the radio wakes for every fifth beacon (the listen interval
+     * wifi_mgr joins with, about 0.5 s), not every DTIM; replies can wait
+     * that long. */
     return held                      ? WIFI_PS_NONE
            : level == MUSE_WIFI_REST ? WIFI_PS_MAX_MODEM
            : level == MUSE_WIFI_DOZE ? WIFI_PS_MIN_MODEM
@@ -439,6 +439,13 @@ void muse_wifi_power(muse_wifi_power_t level)
     portENTER_CRITICAL(&s_power_lock);
     s_power_level = level;
     portEXIT_CRITICAL(&s_power_lock);
+    esp_wifi_set_ps(power_ps());
+#endif
+}
+
+void muse_wifi_power_reapply(void)
+{
+#if !CONFIG_MUSE_GADGET_BLE_STANDALONE
     esp_wifi_set_ps(power_ps());
 #endif
 }

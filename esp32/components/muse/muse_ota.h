@@ -25,7 +25,7 @@ extern "C" {
 
 /* This custom build's identity, compared with the manifest's "version".
  * Bump on every release that goes to the relay. */
-#define MUSE_CUSTOM_FW_ID "zhou-v18"
+#define MUSE_CUSTOM_FW_ID "V1.0.43"
 
 /* Start a check (install=false: report only) or check+install (true).
  * False if already running or the relay isn't configured. */

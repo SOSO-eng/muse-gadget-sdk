@@ -18,6 +18,8 @@
 #include "muse_ui.h"
 #include "muse_home.h"
 #include "muse_swipe.h"
+#include "muse_pages.h"
+#include "muse_poker.h"
 #include "muse_mic_ring.h"
 #include "muse_touch.h"
 #include "muse_turn_dot.h"
@@ -60,6 +62,10 @@
 #include "muse_icons.h"
 #include "muse_input.h"
 #include "muse_chat.h"
+#include "muse_clock.h"
+#include "muse_usage.h"
+#include "muse_ota.h"   /* V1.0.35: never idle-close mid-update */
+#include "muse_crashlog.h"
 #include "muse_console.h"
 #include "muse_lang.h"
 #include "muse_link.h"
@@ -197,6 +203,12 @@ static void update_tileview_swipe(void)
 {
     if (!s_tv) return;
     bool enabled = s_swipe_enabled && !s_touch_talk_down && !s_volume_swiping;
+#if CONFIG_MUSE_LATEST_REPLY
+    /* V1.0.1: page swipes are gestures the UI navigates itself (the
+     * right-swipe sequence, the Launcher); the tileview never scrolls
+     * under a finger, so a swipe can't land between destinations. */
+    enabled = false;
+#endif
 #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
     enabled = enabled && !s_note_listening;
 #endif
@@ -227,8 +239,9 @@ static bool face_shown(void)
 
 bool muse_ui_face_active(void)
 {
-    /* The option picker covers it too: a held touch chooses, it doesn't talk. */
-    return !muse_options_ui_open() && face_shown();
+    /* The option picker covers it too: a held touch chooses, it doesn't talk.
+     * So does the poker page overlay (V1.0.6). */
+    return !muse_options_ui_open() && !muse_poker_is_open() && face_shown();
 }
 
 /* A phone's app may have the touch (muse_touch_set_shareable): the face, nothing over it. Never Settings, its
@@ -244,7 +257,26 @@ bool muse_ui_volume_swiping(void)
     return s_volume_swiping;
 }
 static lv_obj_t *s_settings;
-static lv_obj_t *s_status;     /* the Status page, one swipe right of the home */
+static lv_obj_t *s_status;
+#if CONFIG_MUSE_LATEST_REPLY
+/* V1.0.1 navigation: the Launcher overlay (top-edge swipe down) and the
+ * right-swipe function-page sequence (muse_pages.h). s_seq_idx is the
+ * sequence page on show, -1 on the face (or a page reached outside the
+ * sequence), -2 on Latest Reply reached by the back swipe from home
+ * (the page left of home, V1.0.4). */
+static lv_obj_t *s_launcher;
+static lv_obj_t *s_launcher_grid;
+static int s_launcher_scroll0;   /* grid scroll at touch-down: close only from the top */
+static bool s_launcher_open;
+static int s_seq_idx = -1;
+static bool s_press_on_slider;
+static void goto_page(muse_page_id_t id);
+static void launcher_show(bool open);
+static void seq_next(void);
+static void seq_prev(void);
+static void goto_face(void);
+bool muse_ui_seq_owns_right_swipe(void);
+#endif     /* the Status page, one swipe right of the home */
 /* Page dots, at most: the latest reply (CONFIG_MUSE_LATEST_REPLY), Status
  * (the v1.0 home), the face or home, Settings; s_ndots of them are made. */
 #define PAGE_DOTS 4
@@ -587,6 +619,10 @@ static lv_obj_t *s_review_position;
 #endif
 static lv_obj_t *s_meter[METER_SEGS];
 static lv_obj_t *s_speaker;
+static lv_obj_t *s_home_clock_l, *s_home_clock_r;   /* V1.0.19: time | date */
+static char s_home_clock_l_shown[16], s_home_clock_r_shown[32];
+static lv_obj_t *s_usage_arc_ui, *s_usage_lbl_ui; /* V1.0.25 ring on the real face */
+static int s_usage_shown_ui = -2;
 static lv_obj_t *s_speaker_icon;
 static lv_obj_t *s_aux_icon;
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
@@ -665,6 +701,23 @@ static uint32_t s_caption_version;
 static float s_next_power_update;
 static float s_next_settings_tick;
 static bool s_dark;
+/* Wake sequencing (V1.0.8): after SLPOUT the panel needs ~120 ms to
+ * settle and its GRAM may hold a stale or garbled frame (the green
+ * blocks seen at wake). Brightness stays 0 while the first full frame
+ * is drawn, the screen is invalidated again once the panel has
+ * settled, and brightness only rises after that frame has rendered.
+ * Nothing here blocks the LVGL task, so touch works at once.
+ * Stage 1: settling; stage 2: awaiting the post-settle frame. */
+static int s_wake_stage;
+static int64_t s_wake_at_us;
+static bool s_wake_frame_done;
+static void on_render_ready(lv_event_t *e)
+{
+    (void)e;
+    if (s_wake_stage == 2) {
+        s_wake_frame_done = true;
+    }
+}
 static int s_brightness = -1;       /* last applied */
 static int s_preview_brightness = -1;
 static int s_shown_page = -1;
@@ -1302,57 +1355,19 @@ static void show_speaker(bool on)
 {
     /* Off is the one that stands out, like a lit flashlight button. */
     /* Muted: #8E2426, darker than the mic ring's red. */
-    muse_theme_set_style_bg_color(s_speaker, lv_color_hex(on ? COLOR_METER_OFF : 0x8e2426), 0);
+    /* V1.0.25: disc stays transparent; the usage ring is the visual. */
     muse_theme_set_style_text_color(s_speaker_icon, lv_color_hex(on ? COLOR_DIM : 0xffffff), 0);
     lv_label_set_text(s_speaker_icon, on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
     s_shown_speaker = on;
 }
 
-static void set_speaker_size(void *obj, int32_t px)
+/* V1.0.27: long-press the usage ring = refresh now (speaker on/off
+ * long-press stays removed; mute is in Settings > Sound). */
+static void usage_ring_long_press(lv_event_t *e)
 {
-    lv_obj_set_size(obj, px, px);
-}
-
-/* Swells over the long press, so the toggle lands as it reaches full size. */
-static void speaker_grow(bool grow)
-{
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, s_speaker);
-    lv_anim_set_exec_cb(&a, set_speaker_size);
-    lv_anim_set_values(&a, lv_obj_get_width(s_speaker), SPEAKER_PX + (grow ? SPEAKER_GROW_PX : 0));
-    lv_anim_set_duration(&a, grow ? SPEAKER_HOLD_MS : 150);
-    lv_anim_start(&a);
-}
-
-/* Touch and hold to toggle, like the lock screen's flashlight; a tap only says so. */
-static void on_speaker_event(lv_event_t *e)
-{
-    bool on = muse_settings_speaker_on();
-    bool idle = muse_state_mode(NULL) == MUSE_MODE_IDLE;   /* don't cover a reply's captions */
-    switch (lv_event_get_code(e)) {
-    case LV_EVENT_PRESSED:
-        speaker_grow(true);
-        break;
-    case LV_EVENT_LONG_PRESSED:
-        muse_settings_set_speaker_on(!on);
-        show_speaker(!on);
-        if (idle) {
-            muse_state_set_hint(on ? "Speaker off" : "Speaker on");
-        }
-        break;
-    case LV_EVENT_SHORT_CLICKED:
-        if (idle) {
-            muse_state_set_hint(on ? "Hold to mute" : "Hold to unmute");
-        }
-        break;
-    case LV_EVENT_RELEASED:
-    case LV_EVENT_PRESS_LOST:
-        speaker_grow(false);
-        break;
-    default:
-        break;
-    }
+    (void)e;
+    muse_usage_refresh_now();
+    s_usage_shown_ui = -2; /* force redraw into the fetching state */
 }
 
 /* Upper left by the status icons, where a thumb finds it without covering the reply. */
@@ -1364,14 +1379,36 @@ static void build_speaker(lv_obj_t *face, int x, int y)
     lv_obj_set_style_radius(s_speaker, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(s_speaker, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_speaker, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_ext_click_area(s_speaker, 12);   /* a fingertip is bigger than the circle */
-    static const lv_event_code_t EVENTS[] = { LV_EVENT_PRESSED, LV_EVENT_LONG_PRESSED, LV_EVENT_SHORT_CLICKED,
-                                              LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST };
-    for (size_t i = 0; i < sizeof(EVENTS) / sizeof(EVENTS[0]); i++) {
-        lv_obj_add_event_cb(s_speaker, on_speaker_event, EVENTS[i], NULL);
-    }
+    /* V1.0.27: long-press refreshes usage data; no speaker toggle. */
+    lv_obj_add_flag(s_speaker, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_speaker, usage_ring_long_press, LV_EVENT_LONG_PRESSED, NULL);
     s_speaker_icon = make_label(s_speaker, &lv_font_montserrat_28, COLOR_DIM);
     lv_obj_center(s_speaker_icon);
+    lv_obj_add_flag(s_speaker_icon, LV_OBJ_FLAG_HIDDEN); /* V1.0.25: ring, not volume icon */
+    /* V1.0.25: V1.0.24 built the ring in muse_home.c, but this board
+     * runs the muse_ui face (s_home false), so it never showed. Build
+     * it here, in the speaker disc's place. */
+    lv_obj_set_style_bg_opa(s_speaker, LV_OPA_TRANSP, 0);
+    s_usage_arc_ui = lv_arc_create(s_speaker);
+    lv_obj_set_size(s_usage_arc_ui, SPEAKER_PX, SPEAKER_PX);
+    lv_obj_center(s_usage_arc_ui);
+    lv_arc_set_rotation(s_usage_arc_ui, 270);
+    lv_arc_set_bg_angles(s_usage_arc_ui, 0, 360);
+    lv_arc_set_range(s_usage_arc_ui, 0, 100);
+    lv_arc_set_value(s_usage_arc_ui, 0);
+    lv_obj_remove_style(s_usage_arc_ui, NULL, LV_PART_KNOB);
+    lv_obj_add_flag(s_usage_arc_ui, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_usage_arc_ui, usage_ring_long_press, LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_set_style_arc_width(s_usage_arc_ui, 7, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_usage_arc_ui, 7, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_usage_arc_ui, lv_color_hex(0x2e2552), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_usage_arc_ui, lv_color_hex(0x8b84a8), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_usage_arc_ui, true, LV_PART_INDICATOR);
+    s_usage_lbl_ui = make_label(s_speaker, &lv_font_montserrat_14, COLOR_DIM);
+    lv_label_set_text(s_usage_lbl_ui, "--");
+    lv_obj_center(s_usage_lbl_ui);
+    lv_obj_remove_flag(s_usage_lbl_ui, LV_OBJ_FLAG_CLICKABLE);
+    s_usage_shown_ui = -2;
     lv_obj_align(s_speaker, LV_ALIGN_CENTER, x, y);
     show_speaker(muse_settings_speaker_on());
 }
@@ -2171,6 +2208,9 @@ static void apply_text_size(void)
  * paging, Settings, images and the wake cover keep their own touch handling. */
 static bool volume_swipe_allowed(void)
 {
+#if CONFIG_MUSE_LATEST_REPLY
+    if (s_launcher_open || muse_poker_is_open()) return false;
+#endif
     if (!muse_board->audio_init || !s_face_active || !s_swipe_enabled ||
         s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() ||
         s_image_dsc.data || !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) ||
@@ -2273,7 +2313,14 @@ static void on_volume_swipe(lv_event_t *e)
         s_volume_swipe = (muse_volume_swipe_t){0};
         if (volume_swipe_allowed()) {
             lv_indev_get_point(lv_indev_active(), &point);
-            muse_volume_swipe_begin(&s_volume_swipe, point.x, point.y, s_h, muse_settings_volume());
+            /* V1.0.2: the top strip belongs to the Launcher swipe-down
+             * (starts y<=40); volume drags start below it (y>64), so the
+             * two vertical gestures can never claim the same touch.
+             * V1.0.8: the bottom 40 px belongs to the swipe-up-home
+             * gesture, so volume drags don't start there either. */
+            if (point.y > 64 && point.y < s_h - 40) {
+                muse_volume_swipe_begin(&s_volume_swipe, point.x, point.y, s_h, muse_settings_volume());
+            }
         }
         break;
     case LV_EVENT_PRESSING:
@@ -2465,6 +2512,22 @@ static void build_screen(void)
     }
     if (!s_home) {
         build_button_icons(face);   /* the home has its own buttons; rim hints stay (build_overlays) */
+    }
+    if (!s_small && muse_board->round) {
+        /* V1.0.19: wall time left, date right, in the empty bands
+         * beside Pikachu at mid-height -- clear of the speaker
+         * (upper left), mic (upper right) and power (lower right)
+         * icons, and of the avatar's ink. Non-clickable, so volume
+         * drags and swipes pass through. */
+        /* V1.0.20: bigger, on the centre line, symmetric. */
+        s_home_clock_l = make_label(face, &lv_font_montserrat_28, COLOR_DIM);
+        lv_obj_set_width(s_home_clock_l, 124);
+        lv_obj_align(s_home_clock_l, LV_ALIGN_CENTER, -168, 0);
+        lv_obj_remove_flag(s_home_clock_l, LV_OBJ_FLAG_CLICKABLE);
+        s_home_clock_r = make_label(face, &lv_font_montserrat_20, COLOR_DIM);
+        lv_obj_set_width(s_home_clock_r, 124);
+        lv_obj_align(s_home_clock_r, LV_ALIGN_CENTER, 168, 0);
+        lv_obj_remove_flag(s_home_clock_r, LV_OBJ_FLAG_CLICKABLE);
     }
 
     /* Status line: connectivity icons + power. */
@@ -2896,9 +2959,119 @@ static int64_t s_press_us;
 static void swipe_sample(void);
 static muse_swipe_t s_swipe;
 
+
+#if CONFIG_MUSE_LATEST_REPLY
+/* Gestures, judged at lift from the touch's start and end.
+ * V1.0.4: a line, not a ring (V1.0.3's loop is gone). Latest Reply
+ * sits left of home, the function-page sequence right of it:
+ *   Latest Reply - Home - sequence pages in the user's order
+ * Swiping toward the right-hand pages (finger moves left) advances
+ * along the line and stops at the last sequence page; the opposite
+ * swipe (finger moves right) walks back page by page, from home
+ * into Latest Reply (the old home-swipe-to-reply), and stops there.
+ * Neither end wraps around.
+ * Face top-edge (y<=40) swipe down opens the Launcher; swipe up
+ * closes it only when its grid is scrolled to the top.
+ * Sliders, the keyboard and other sub-sub-pages keep their touches:
+ * only the face, the sequence pages and the Settings list navigate. */
+static void page_gesture_release(int dx, int dy, int x0, int y0, int64_t dt_ms)
+{
+    if (!s_tv || s_dark || s_touch_talk_down || s_press_on_slider ||
+        muse_voice_in_call() || muse_options_ui_open() ||
+        muse_passcode_ui_locked_face() ||
+        (s_cover && !lv_obj_has_flag(s_cover, LV_OBJ_FLAG_HIDDEN)) ||
+        (s_pair && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) ||
+        (s_image && !lv_obj_has_flag(s_image, LV_OBJ_FLAG_HIDDEN))) {
+        return;
+    }
+    if (dt_ms < 40 || dt_ms > 1200) {
+        return;
+    }
+    const int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    /* Bottom-edge swipe up goes home from every page (V1.0.8), the
+     * Launcher included. Only a touch starting in the bottom 40 px
+     * counts, so a list scrolled from its middle still scrolls, and
+     * the poker buttons (above the edge band) still tap. */
+    if (y0 >= s_h - 40 && dy <= -70 && ady > adx * 2) {
+        goto_face();
+        return;
+    }
+    if (s_launcher_open) {
+        if (dy <= -70 && ady > adx * 2 && s_launcher_scroll0 <= 0) {
+            launcher_show(false);   /* scrolling the grid up never closes it */
+        }
+        return;
+    }
+    if ((s_face_active || muse_poker_is_open()) && y0 <= 40 && dy >= 70 &&
+        ady > adx * 2) {
+        launcher_show(true);   /* top edge only; volume starts below y=64 */
+        return;
+    }
+    if (adx < 70 || adx <= ady * 2) {
+        return;
+    }
+    if (muse_poker_is_open()) {
+        /* The poker overlay (V1.0.6): in the sequence it walks the line
+         * like any sequence page; opened from the Launcher alone, either
+         * swipe goes home. Button taps never reach here (adx < 70). */
+        if (s_seq_idx >= 0) {
+            if (dx < 0) {
+                seq_next();
+            } else {
+                seq_prev();
+            }
+        } else {
+            goto_face();
+        }
+        return;
+    }
+    lv_obj_t *active = lv_tileview_get_tile_active(s_tv);
+    bool on_latest = active == muse_latest_reply_tile();
+    bool on_seq_page = s_seq_idx >= 0 &&
+        (on_latest || muse_ui_seq_owns_right_swipe());
+    bool on_settings_home = active == s_settings && !muse_settings_ui_in_subpage();
+    if (!s_face_active && !on_seq_page && !on_settings_home && !on_latest) {
+        return;   /* a sub-sub-page (keyboard, Wi-Fi detail...): its own gestures */
+    }
+    if (dx < 0) {
+        /* Toward the right-hand pages: advance along the line, stopping
+         * at the last sequence page. Latest Reply left of home (or a
+         * page reached outside the sequence) advances home. */
+        if (s_face_active || on_seq_page) {
+            seq_next();
+        } else if (on_latest || on_settings_home) {
+            goto_face();
+        }
+    } else {
+        /* Back along the line: on a sequence page it steps to the
+         * previous page, then home, then Latest Reply left of home,
+         * where it stops (however Latest Reply was opened). Settings
+         * reached outside the sequence steps straight home. */
+        if (s_face_active || on_seq_page || on_latest) {
+            seq_prev();
+        } else if (on_settings_home) {
+            goto_face();
+        }
+    }
+}
+#endif
+
 static void on_any_release(lv_event_t *e)
 {
     (void)e;
+#if CONFIG_MUSE_LATEST_REPLY
+    {
+        lv_point_t end = { 0, 0 };
+        if (s_indev) {
+            lv_indev_get_point(s_indev, &end);
+        }
+        int64_t dt_ms = s_press_us ? (esp_timer_get_time() - s_press_us) / 1000 : 0;
+        if (s_swipe.down) {
+            page_gesture_release(end.x - s_swipe.x0, end.y - s_swipe.y0,
+                                 s_swipe.x0, s_swipe.y0, dt_ms);
+        }
+    }
+#endif
     s_press_us = 0;
     swipe_sample();   /* the lift's own point, then up (its swiped stays for the click events after it) */
     s_swipe.down = false;
@@ -3027,6 +3200,13 @@ static void swipe_down(void);
 static void on_any_press(lv_event_t *e)
 {
     s_press_us = esp_timer_get_time();
+#if CONFIG_MUSE_LATEST_REPLY
+    {
+        lv_obj_t *pressed = lv_indev_get_active_obj();
+        s_press_on_slider = pressed && lv_obj_check_type(pressed, &lv_slider_class);
+        s_launcher_scroll0 = s_launcher_grid ? lv_obj_get_scroll_y(s_launcher_grid) : 0;
+    }
+#endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     if (s_pair_ok == PAIR_OK_UPDATE && muse_local_press_prompting() && atomic_load(&s_ask_shown)) {
         /* The update card's Confirm, a real tap on it, confirms the update (on_pair_ok, at the tap's release on the
@@ -3190,11 +3370,246 @@ static void build_volume_hint(void)
     lv_obj_add_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
 }
 
+#if CONFIG_MUSE_LATEST_REPLY
+/* ---------- V1.0.1: Launcher + right-swipe sequence ---------- */
+
+/* Go to a function page, wherever it lives: the latest-reply tile, the
+ * Settings list, or a Settings sub-page. Animated like the old tile
+ * swipe; the sequence index follows when the page is in the sequence. */
+static void goto_page(muse_page_id_t id)
+{
+    if (!s_tv) {
+        return;
+    }
+    launcher_show(false);
+    (void)muse_pages_seq_count();   /* load first: seq_index alone doesn't */
+    /* Latest Reply is only ever the page left of home (V1.0.5), whether
+     * reached by the back swipe or its Launcher card: its stop is -2,
+     * never a sequence position. */
+    s_seq_idx = id == MUSE_PAGE_LATEST ? -2 : muse_pages_seq_index(id);
+    const char *sub = muse_page_settings_name(id);
+    if (id == MUSE_PAGE_POKER) {
+        /* The poker page is an overlay over the face tile (V1.0.6), so
+         * the sequence position above is what swipes walk from. */
+        lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
+        muse_poker_show(true);
+    } else if (id == MUSE_PAGE_LATEST) {
+        muse_poker_show(false);
+        lv_tileview_set_tile(s_tv, muse_latest_reply_tile(), LV_ANIM_ON);
+    } else {
+        muse_poker_show(false);
+        lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_ON);
+        muse_settings_ui_go_home();
+        if (sub) {
+            muse_settings_ui_open(sub);
+        }
+    }
+    s_shown_page = -1;
+    s_next_settings_tick = 0;
+    ESP_LOGI(TAG, "page: %s (sequence %d/%d)", muse_page_name(id),
+             s_seq_idx + 1, muse_pages_seq_count());
+}
+
+static void goto_face(void)
+{
+    s_seq_idx = -1;
+    launcher_show(false);
+    muse_poker_show(false);
+    muse_ui_show_face();
+}
+
+/* Latest Reply left of home, reached by the back swipe from home.
+ * Its stop is -2, the line's left end; it is never in the right-hand
+ * sequence (V1.0.5), so there is no second copy of it. */
+static void goto_latest_left(void)
+{
+    goto_page(MUSE_PAGE_LATEST);
+    s_seq_idx = -2;
+}
+
+/* Advance swipe (finger left, toward the right-hand pages): the next
+ * stop on the line Home -> sequence pages. At the last sequence page
+ * it stops -- no wrap back home or to the first page (V1.0.4). */
+static void seq_next(void)
+{
+    int n = muse_pages_seq_count();
+    if (s_seq_idx == -2) {
+        goto_face();   /* Latest Reply left of home advances home */
+    } else if (s_seq_idx + 1 < n) {
+        goto_page(muse_pages_seq_get(s_seq_idx + 1));
+    }
+    /* else: last sequence page -- stay put */
+}
+
+/* Back swipe (finger right): the previous stop on the same line.
+ * From home (s_seq_idx -1 while the face is up) it goes to Latest
+ * Reply left of home -- the old home-swipe-to-reply -- and stops
+ * there on the next back swipe. From a page reached outside the
+ * sequence (also -1, but the face is not up) it goes straight home;
+ * the caller distinguishes the two by s_face_active. */
+static void seq_prev(void)
+{
+    if (s_seq_idx > 0) {
+        goto_page(muse_pages_seq_get(s_seq_idx - 1));
+    } else if (s_seq_idx == 0) {
+        goto_face();
+    } else if (s_seq_idx == -2) {
+        /* Latest Reply left of home: the line's end -- stay put */
+    } else if (s_face_active) {
+        goto_latest_left();
+    } else {
+        goto_face();
+    }
+}
+
+/* Settings asks before its swipe-right-to-go-back: on a sequence page the
+ * right swipe belongs to the sequence (BACK still returns). */
+bool muse_ui_seq_owns_right_swipe(void)
+{
+    if (s_seq_idx < 0 || s_launcher_open) {
+        return false;
+    }
+    muse_page_id_t id = muse_pages_seq_get(s_seq_idx);
+    const char *sub = muse_page_settings_name(id);
+    const char *cur = muse_settings_ui_page_name();
+    if (id == MUSE_PAGE_SETTINGS) {
+        return cur && !strcmp(cur, "home");
+    }
+    return sub && cur && !strcmp(cur, sub);
+}
+
+static void launcher_anim_y(void *obj, int32_t v)
+{
+    lv_obj_set_y(obj, v);
+}
+
+static void launcher_hidden_cb(lv_anim_t *anim)
+{
+    if (!s_launcher_open) {
+        lv_obj_add_flag((lv_obj_t *)anim->var, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void launcher_show(bool open)
+{
+    if (!s_launcher || open == s_launcher_open) {
+        return;
+    }
+    s_launcher_open = open;
+    if (open) {
+        lv_obj_remove_flag(s_launcher, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_launcher);
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_launcher);
+    lv_anim_set_exec_cb(&a, launcher_anim_y);
+    lv_anim_set_values(&a, lv_obj_get_y(s_launcher), open ? 0 : -s_h);
+    lv_anim_set_duration(&a, 260);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    if (!open) {
+        lv_anim_set_completed_cb(&a, launcher_hidden_cb);
+    }
+    lv_anim_start(&a);
+}
+
+static void on_launcher_card(lv_event_t *e)
+{
+    if (muse_ui_touch_swiped()) {
+        return;   /* the grid was scrolling, not tapping */
+    }
+    goto_page((muse_page_id_t)(intptr_t)lv_event_get_user_data(e));
+}
+
+static const char *const PAGE_SYMBOLS[MUSE_PAGE_COUNT] = {
+    [MUSE_PAGE_LATEST] = LV_SYMBOL_ENVELOPE,
+    [MUSE_PAGE_SETTINGS] = LV_SYMBOL_SETTINGS,
+    [MUSE_PAGE_WIFI] = LV_SYMBOL_WIFI,
+    [MUSE_PAGE_SOUND] = LV_SYMBOL_VOLUME_MAX,
+    [MUSE_PAGE_DISPLAY] = LV_SYMBOL_IMAGE,
+    [MUSE_PAGE_ABOUT] = LV_SYMBOL_LIST,
+    [MUSE_PAGE_POKER] = LV_SYMBOL_PLAY,
+};
+
+/* The Launcher: a two-column grid of function cards over the face,
+ * scrolling vertically when the registry outgrows one screen. Cards are
+ * the Settings capsule style (deep purple, full radius) so the two
+ * surfaces read as one system. */
+static void build_launcher(lv_obj_t *scr)
+{
+    s_launcher = lv_obj_create(scr);
+    lv_obj_remove_style_all(s_launcher);
+    lv_obj_set_size(s_launcher, s_w, s_h);
+    lv_obj_set_pos(s_launcher, 0, -s_h);
+    muse_theme_set_style_bg_color(s_launcher, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_launcher, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(s_launcher, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_launcher, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *title = make_label(s_launcher, &lv_font_montserrat_20, COLOR_ACCENT);
+    lv_label_set_text(title, "Functions");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 46);
+    lv_obj_remove_flag(title, LV_OBJ_FLAG_CLICKABLE);
+
+    /* Grid viewport inside the round screen's safe chord. */
+    lv_obj_t *grid = lv_obj_create(s_launcher);
+    s_launcher_grid = grid;
+    lv_obj_remove_style_all(grid);
+    lv_obj_set_size(grid, 352, s_h - 150);
+    lv_obj_align(grid, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_flex_align(grid, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(grid, 14, 0);
+    lv_obj_set_style_pad_column(grid, 14, 0);
+    lv_obj_set_style_pad_bottom(grid, 70, 0);   /* clear the bottom curve */
+    lv_obj_set_scroll_dir(grid, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(grid, 5, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(grid, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(grid, LV_OPA_60, LV_PART_SCROLLBAR);
+    muse_theme_set_style_bg_color(grid, lv_color_hex(COLOR_ACCENT), LV_PART_SCROLLBAR);
+
+    for (int i = 0; i < MUSE_PAGE_COUNT; i++) {
+        lv_obj_t *card = lv_button_create(grid);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_size(card, 169, 104);
+        lv_obj_set_style_radius(card, 32, 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        muse_theme_set_style_bg_color(card, lv_color_hex(0x2a1e5c), 0);
+        muse_theme_set_style_bg_color(card, lv_color_hex(0x3d2b7a), LV_STATE_PRESSED);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(card, 8, 0);
+        lv_obj_t *icon = make_label(card, &lv_font_montserrat_28, COLOR_ACCENT);
+        lv_label_set_text(icon, PAGE_SYMBOLS[i]);
+        lv_obj_remove_flag(icon, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *name = make_label(card, &lv_font_montserrat_20, COLOR_LIT);
+        lv_label_set_text(name, muse_page_name((muse_page_id_t)i));
+        lv_obj_remove_flag(name, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(card, on_launcher_card, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+
+    lv_obj_t *hint = make_label(s_launcher, &lv_font_montserrat_14, COLOR_DIM);
+    lv_label_set_text(hint, LV_SYMBOL_UP " swipe up to close");
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -26);
+    lv_obj_remove_flag(hint, LV_OBJ_FLAG_CLICKABLE);
+}
+#else
+bool muse_ui_seq_owns_right_swipe(void) { return false; }
+#endif /* CONFIG_MUSE_LATEST_REPLY */
+
 static void build_overlays(void)
 {
     lv_obj_t *scr = lv_screen_active();
 
     build_volume_hint();
+#if CONFIG_MUSE_LATEST_REPLY
+    if (s_tv) {
+        muse_poker_build(scr, s_w, s_h);
+        build_launcher(scr);
+    }
+#endif
 
     /* Page dots: Status, home, Settings on the v1.0 home; else face, Settings;
      * the latest reply's first (CONFIG_MUSE_LATEST_REPLY). Sized and placed
@@ -3387,6 +3802,9 @@ static void build_overlays(void)
     /* The mic ring (muse_mic_ring.h): painted into every area on its way to
      * the panel, over everything LVGL draws (on_flush_start). */
     lv_display_add_event_cb(lv_display_get_default(), on_flush_start, LV_EVENT_FLUSH_START, NULL);
+    /* Wake sequencing (V1.0.8): brightness rises only after the first
+     * post-settle frame has rendered whole. */
+    lv_display_add_event_cb(lv_display_get_default(), on_render_ready, LV_EVENT_RENDER_READY, NULL);
     s_mic_ring_ready = true;
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     muse_subs_ui_init();   /* Live call subtitles: their band, below the ring */
@@ -3445,9 +3863,17 @@ static bool update_sleep(void)
             muse_passcode_ui_screen_off();               /* an open keypad goes: a wake shows the locked face */
         }
         muse_menu_close();
-#if CONFIG_MUSE_LATEST_REPLY
-        if (s_tv) lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
-#endif
+        /* Screen-off keeps the page (V1.0.8): the tile, the overlays
+         * (Launcher, poker) and the sequence position stay exactly as
+         * they were, so waking restores the original interface state
+         * instead of kicking the user home. They already agree with
+         * each other -- nothing moves while dark -- which is what
+         * V1.0.7's reset was protecting. The one exception is the
+         * passcode: a locked wake shows the locked face (its tick
+         * calls muse_ui_show_face), and an open keypad is closed
+         * above. Bottom-edge swipe up is the way home now. */
+        muse_poker_screen(true);   /* V1.0.19: poker audio/anims stop at dark */
+        s_wake_stage = 0;
         apply_brightness(0);
         if (muse_board->panel_sleep) {
             muse_board->panel_sleep(true);
@@ -3463,12 +3889,40 @@ static bool update_sleep(void)
             muse_passcode_screen_on();   /* "After 5 min": locks here once they passed, before a frame shows */
         }
         if (muse_board->panel_sleep) {
-            muse_board->panel_sleep(false);
+            muse_board->panel_sleep(false);   /* SLPOUT; no blocking settle (V1.0.8) */
         }
         /* Woken by a button: drop the cover now. Woken by touch: on release. */
         if (lv_obj_get_style_bg_opa(s_cover, 0) == LV_OPA_COVER) {
             lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
         }
+        /* Restore the page as it was, repainted whole: the panel's
+         * GRAM can't be trusted across sleep (green blocks), so the
+         * first frame redraws everything while brightness is still
+         * 0, and again after the panel settles (below). The idle
+         * clock restarts too, or a long dark spell would make the
+         * 30 s menu close fire on the first lit frame and kick a
+         * restored Settings page home before it can be touched. */
+        muse_poker_screen(false);   /* V1.0.19: stamp wake, refresh timers */
+        lv_display_trigger_activity(NULL);
+        if (lv_screen_active()) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+        s_wake_stage = muse_board->panel_sleep ? 1 : 0;
+        s_wake_at_us = esp_timer_get_time();
+        s_wake_frame_done = false;
+    }
+    if (!s_dark && s_wake_stage == 1 &&
+        esp_timer_get_time() - s_wake_at_us >= 150000) {
+        /* Panel settled: repaint whole (any band written during the
+         * settle may have been dropped), brightness rises once this
+         * frame has rendered (stage 2). */
+        s_wake_stage = 2;
+        s_wake_frame_done = false;
+        if (lv_screen_active()) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+    } else if (!s_dark && s_wake_stage == 2 && s_wake_frame_done) {
+        s_wake_stage = 0;   /* first clean frame is in GRAM: light it */
     }
     if (!s_dark) {
         int target = muse_settings_brightness();
@@ -3483,6 +3937,15 @@ static bool update_sleep(void)
                 s_preview_brightness = -1;
             } else {
                 target = s_preview_brightness;
+            }
+        }
+        if (s_wake_stage > 0) {
+            /* Dark until the first clean frame renders (above); a
+             * 1 s cap so a missed render event can't leave it dark. */
+            if (esp_timer_get_time() - s_wake_at_us > 1000000) {
+                s_wake_stage = 0;
+            } else {
+                target = 0;
             }
         }
         apply_brightness(target);
@@ -3505,7 +3968,8 @@ static const char *idle_name(muse_wifi_state_t wifi)
     case MUSE_WIFI_NOT_NEARBY:
         return "No Wi-Fi";   /* none of the saved networks is in range */
     default:
-        return joined ? "Reconnecting" : "Connecting";
+        /* V1.0.39: name the stage (Wi-Fi join vs TLS/session below). */
+        return joined ? "Reconnecting Wi-Fi" : "Connecting Wi-Fi";
     }
 }
 
@@ -3522,6 +3986,96 @@ static void update_card_wake(void)
 #endif
 }
 
+/* Home dual clock (V1.0.19): string-gated, refreshed from the
+ * 0.25 s chrome tick but only redrawn when the minute/date rolls.
+ * Hidden while a reply layout owns the face. */
+static void update_usage_ring(void)
+{
+    if (!s_usage_arc_ui) return;
+    muse_usage_poll();
+    char fail[12] = "";
+    int state = muse_usage_state(fail, sizeof(fail));
+    if (state == 1) { /* fetching: spinning arc */
+        s_usage_shown_ui = -2;
+        lv_arc_set_rotation(s_usage_arc_ui,
+                            270 + (int)((lv_tick_get() / 4) % 360));
+        lv_arc_set_value(s_usage_arc_ui, 30);
+        lv_obj_set_style_arc_color(s_usage_arc_ui, lv_color_hex(0xa79fc0) /* V1.0.36: grey-violet, no cyan */,
+                                   LV_PART_INDICATOR);
+        lv_label_set_text(s_usage_lbl_ui, "...");
+        lv_obj_center(s_usage_lbl_ui);
+        return;
+    }
+    lv_arc_set_rotation(s_usage_arc_ui, 270);
+    int pct = 0; char reset[16] = "";
+    bool have = muse_usage_get(&pct, reset, sizeof(reset));
+    int key = state == 2 ? -100 - (int)fail[0] : have ? pct : -1;
+    if (key == s_usage_shown_ui) return;
+    s_usage_shown_ui = key;
+    char buf[32];
+    if (state == 2) { /* brief failure stage code */
+        lv_arc_set_value(s_usage_arc_ui, 0);
+        lv_obj_set_style_arc_color(s_usage_arc_ui, lv_color_hex(0xb85c5c),
+                                   LV_PART_INDICATOR);
+        /* V1.0.31: point at the diagnostic upload. */
+        snprintf(buf, sizeof(buf), "FAIL\n%s\nUPLOAD", fail);
+    } else {
+        lv_arc_set_value(s_usage_arc_ui, have ? pct : 0);
+        /* V1.0.36: muted grey-violet family; only >=85% keeps a
+         * desaturated red warning. */
+        uint32_t col = !have ? 0x6e6884 : pct < 60 ? 0x9a93b8 : pct < 85 ? 0xbfb8d4 : 0xb85c5c;
+        lv_obj_set_style_arc_color(s_usage_arc_ui, lv_color_hex(col), LV_PART_INDICATOR);
+        if (have) snprintf(buf, sizeof(buf), "%s\n%d%%", reset, pct);
+        else snprintf(buf, sizeof(buf), "--");
+    }
+    lv_label_set_text(s_usage_lbl_ui, buf);
+    lv_obj_center(s_usage_lbl_ui);
+}
+
+static void update_home_clock(void)
+{
+    update_usage_ring();
+    if (!s_home_clock_l || !s_home_clock_r) {
+        return;
+    }
+    bool show = s_answer < 0;
+    lv_obj_set_flag(s_home_clock_l, LV_OBJ_FLAG_HIDDEN, !show);
+    lv_obj_set_flag(s_home_clock_r, LV_OBJ_FLAG_HIDDEN, !show);
+    if (!show) {
+        return;
+    }
+    /* V1.0.22: English weekday -- the home clock uses Montserrat
+     * with no CJK fallback, so Chinese weekday glyphs rendered as
+     * missing-glyph boxes under the date. */
+    static const char *const WDAY[] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+    };
+    char buf[32];
+    struct tm tm;
+    if (muse_clock_local(&tm)) {
+        snprintf(buf, sizeof(buf), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        if (strcmp(buf, s_home_clock_l_shown) != 0) {
+            strcpy(s_home_clock_l_shown, buf);
+            lv_label_set_text(s_home_clock_l, buf);
+        }
+        snprintf(buf, sizeof(buf), "%02d-%02d\n%s", tm.tm_mon + 1, tm.tm_mday,
+                 WDAY[tm.tm_wday % 7]);
+        if (strcmp(buf, s_home_clock_r_shown) != 0) {
+            strcpy(s_home_clock_r_shown, buf);
+            lv_label_set_text(s_home_clock_r, buf);
+        }
+    } else {
+        if (strcmp(s_home_clock_l_shown, "--:--") != 0) {
+            strcpy(s_home_clock_l_shown, "--:--");
+            lv_label_set_text(s_home_clock_l, "--:--");
+        }
+        if (s_home_clock_r_shown[0]) {
+            s_home_clock_r_shown[0] = '\0';
+            lv_label_set_text(s_home_clock_r, "");
+        }
+    }
+}
+
 static void update_chrome(float now)
 {
     muse_options_ui_tick(face_shown() && !muse_voice_in_call() && !s_image_dsc.data &&
@@ -3531,6 +4085,7 @@ static void update_chrome(float now)
         return;
     }
     s_next_settings_tick = now + SETTINGS_TICK_S;
+    update_home_clock();
 
     if (s_tv) {
         lv_obj_t *active = lv_tileview_get_tile_active(s_tv);
@@ -3564,12 +4119,19 @@ static void update_chrome(float now)
             muse_status_tick();
         }
         /* The menu (and Status) close to the home after 30 s untouched;
-         * the latest reply is a page to read, not a menu: it stays. */
+         * the latest reply is a page to read, not a menu: it stays.
+         * V1.0.35: Settings (list and every sub-page, About's update
+         * page included) also stays until the owner leaves it: the
+         * 30 s close kept kicking an idle About page home mid-read /
+         * mid-update. An OTA in flight never gets idle-closed from
+         * any tile. Screen auto-sleep is separate and still applies;
+         * wake restores the page as it was. */
         bool reading = false;
 #if CONFIG_MUSE_LATEST_REPLY
         reading = active == muse_latest_reply_tile();
 #endif
-        if (active != s_face && !reading && ui_inactive_ms() > MENU_IDLE_CLOSE_MS) {
+        if (active != s_face && !reading && !page && !muse_ota_busy() &&
+            ui_inactive_ms() > MENU_IDLE_CLOSE_MS) {
             muse_settings_ui_go_home();
             muse_ui_show_face();
         }
@@ -3601,15 +4163,28 @@ static void update_chrome(float now)
      * the last failure, so the label doesn't flicker back to Ready between them.
      */
     static bool s_vm_unreachable;
+    static bool s_vm_waking;   /* V1.0.41: gateway 502, VM upstream waking */
     if (w.state == MUSE_WIFI_CONNECTED) {
         if (h.state == MUSE_HATCH_UNREACHABLE) {
             s_vm_unreachable = true;
+            s_vm_waking = strstr(h.detail, "waking") != NULL;
         } else if (h.state != MUSE_HATCH_TESTING) {
             s_vm_unreachable = false;
+            s_vm_waking = false;
         }
-        if (s_vm_unreachable) s_idle_name = "Can't reach Muse";
+        if (s_vm_unreachable) {
+            s_idle_name = s_vm_waking ? "Waking Muse..." : "Can't reach Muse";
+        } else if (h.state == MUSE_HATCH_TESTING) {
+            /* V1.0.39: Wi-Fi is up; show which stage is still connecting
+             * (literals, so the label's pointer change redraws it). */
+            s_idle_name = !strcmp(h.detail, "TLS...") ? "TLS..."
+                        : !strcmp(h.detail, "Session...") ? "Session..."
+                        : !strcmp(h.detail, "Finding VM...") ? "Finding VM..."
+                        : "Connecting...";
+        }
     } else {
         s_vm_unreachable = false;
+        s_vm_waking = false;
     }
 #endif
     muse_ble_status_t b;
@@ -4682,8 +5257,19 @@ static void mode_watch(lv_timer_t *timer)
     turn_dot_sync();   /* within a refresh of the change, like the ring */
 }
 
+/* V1.0.37: UI heartbeat for the hang monitor (muse_crashlog.c). */
+static volatile int64_t s_frame_us;
+uint32_t muse_ui_heartbeat_ms(void)
+{
+    int64_t t = s_frame_us;
+    if (!t) return 0;
+    int64_t d = (esp_timer_get_time() - t) / 1000;
+    return d < 0 ? 0 : d > UINT32_MAX ? UINT32_MAX : (uint32_t)d;
+}
+
 static void frame_tick(lv_timer_t *timer)
 {
+    s_frame_us = esp_timer_get_time();
     (void)timer;
 #if CONFIG_MUSE_PERF
     int64_t t0 = esp_timer_get_time();
@@ -4789,6 +5375,9 @@ esp_err_t muse_ui_start(void)
         muse_menu_build(lv_screen_active(), s_w, s_h);
     }
     build_overlays();
+    muse_crashlog_init();      /* V1.0.19: persist last crash context */
+    muse_crashlog_monitor_start();   /* V1.0.37: hang record + auto restart */
+    muse_clock_sntp_start();   /* V1.0.19: wall clock for home/poker timers */
     s_frame_timer = lv_timer_create(frame_tick, muse_board->frame_ms, NULL);
     lv_timer_create(mode_watch, MODE_WATCH_MS, NULL);
     muse_perf_start(disp, s_indev);
@@ -4809,6 +5398,11 @@ void muse_ui_goto(const char *page)
         return;
     }
     lv_display_trigger_activity(NULL);   /* counts as a touch for the menu's 30 s close */
+#if CONFIG_MUSE_LATEST_REPLY
+    launcher_show(false);   /* a console jump leaves the sequence (V1.0.7) */
+    muse_poker_show(false);
+    s_seq_idx = -1;
+#endif
     if (!strcmp(page, "status") && s_status) {
         lv_tileview_set_tile(s_tv, s_status, LV_ANIM_OFF);
     } else if (!strncmp(page, "settings", 8)) {
@@ -4834,6 +5428,15 @@ void muse_ui_show_face(void)
     if (!s_tv) {
         return;
     }
+#if CONFIG_MUSE_LATEST_REPLY
+    /* Every path home (idle close, a voice turn, the passcode, a call)
+     * resets the navigation state with the tile (V1.0.7): a stale
+     * sequence index on the face swallows the next advance swipe, and
+     * a poker overlay left up covers the face it returned to. */
+    launcher_show(false);
+    muse_poker_show(false);
+    s_seq_idx = -1;
+#endif
     s_swipe_enabled = true;
     update_tileview_swipe();   /* still locked while the screen mic is held */
     lv_tileview_set_tile(s_tv, s_face, muse_board->epaper ? LV_ANIM_OFF : LV_ANIM_ON);

@@ -46,6 +46,25 @@ size_t muse_tts_poll(uint8_t *buf, size_t cap, int *state);
 /* Abandon the current fetch (turn cancelled / new turn). */
 void muse_tts_cancel(void);
 
+/* True while a fetch is running (conversation or poker speech share the
+ * one worker; a new job must wait or retry, never silently drop). */
+bool muse_tts_busy(void);
+
+/* Wait until no fetch is running. False on timeout. Callers that cancel
+ * a fetch they own (poker speech) wait here so no stale RUNNING state is
+ * left behind to block the next job. */
+bool muse_tts_wait_idle(int timeout_ms);
+
+/* Why the last fetch failed, for an on-screen hint instead of silence. */
+typedef enum {
+    MUSE_TTS_ERR_NONE = 0,
+    MUSE_TTS_ERR_TIMEOUT,    /* no first byte / stalled stream */
+    MUSE_TTS_ERR_CONNECT,    /* could not reach the relay */
+    MUSE_TTS_ERR_REJECTED,   /* relay answered non-200 (auth/config) */
+    MUSE_TTS_ERR_OTHER,
+} muse_tts_err_t;
+muse_tts_err_t muse_tts_last_error(void);
+
 /* Relay URL + token snapshot for the custom OTA (muse_ota.c), which hosts
  * firmware on the same server. False if no URL is configured. */
 bool muse_tts_relay_config(char *url, size_t url_cap, char *token, size_t token_cap);

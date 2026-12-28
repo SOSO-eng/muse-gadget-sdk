@@ -20,6 +20,8 @@
 #include <sys/time.h>
 
 #include "esp_attr.h"
+#include "esp_netif_sntp.h"
+#include "esp_sntp.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "nvs.h"
@@ -124,7 +126,14 @@ bool muse_clock_local(struct tm *out)
     uint8_t fl;
     muse_clock_get(&ms, &off, &fl);
     if (ms == INT64_MIN) {
-        return false;
+        /* SNTP (or anything else) may have set the system clock without
+         * the phone magic: trust a plausible wall time all the same. */
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        if (tv.tv_sec < 1704067200) {   /* before 2024: never set */
+            return false;
+        }
+        ms = (int64_t)tv.tv_sec * 1000;
     }
     time_t t = (time_t)(ms / 1000) + (time_t)off * 60;
     gmtime_r(&t, out);
@@ -135,4 +144,33 @@ bool muse_clock_24h(void)
 {
     load();
     return s_flags & 1;
+}
+
+static void on_sntp_sync(struct timeval *tv)
+{
+    (void)tv;
+    portENTER_CRITICAL(&s_mux);
+    s_synced = SYNCED_MAGIC;
+    if (s_offset == 0 && s_saved_offset == 0) {
+        s_offset = 480;   /* Zhou's badge: Asia/Shanghai until a phone says otherwise */
+    }
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGI(TAG, "SNTP sync");
+}
+
+void muse_clock_sntp_start(void)
+{
+    static bool started;
+    if (started || esp_sntp_enabled()) {
+        return;
+    }
+    started = true;
+    load();
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    cfg.sync_cb = on_sntp_sync;
+    cfg.wait_for_sync = false;
+    esp_err_t err = esp_netif_sntp_init(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SNTP init failed: %s", esp_err_to_name(err));
+    }
 }

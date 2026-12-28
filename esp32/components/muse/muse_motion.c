@@ -32,7 +32,11 @@ static bool s_was_asleep;
 static atomic_uint s_wakes;
 static atomic_uint s_detection_ms;
 
+static atomic_bool s_requested_by_page;
+
 bool muse_motion_active(void) { return atomic_load(&s_active); }
+int muse_motion_pose(void) { return atomic_load(&s_pose); }
+void muse_motion_request(bool on) { atomic_store(&s_requested_by_page, on); }
 bool muse_motion_quiet(void) { return atomic_load(&s_quiet); }
 uint32_t muse_motion_poll_ms(void)
 {
@@ -69,7 +73,8 @@ bool muse_motion_tick(uint32_t now)
         if (s_core.have_reference) s_core.rebase = true;
     }
     s_was_asleep = asleep;
-    bool wanted = muse_settings_lift_wake() || muse_settings_face_down_quiet();
+    bool wanted = muse_settings_lift_wake() || muse_settings_face_down_quiet()
+                  || atomic_load(&s_requested_by_page);
     if (wanted != s_requested) {
         s_requested = wanted;
         clear_state();

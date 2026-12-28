@@ -35,13 +35,13 @@
 #include "muse_icons.h"
 #include "muse_input.h"
 #include "muse_link.h"
-#include "muse_pixel.h"
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_status_conn.h"
 #include "muse_text.h"
 #include "muse_touch.h"
 #include "muse_type.h"
+#include "muse_usage.h"
 #include "muse_ui.h"
 #include "muse_vol_show.h"
 #include "muse_wifi.h"
@@ -83,6 +83,8 @@ static lv_obj_t *s_bolt;   /* the charging bolt while external power is connecte
 static lv_obj_t *s_time, *s_line, *s_name;
 static lv_obj_t *s_hold;
 static lv_obj_t *s_spk, *s_spk_icon;
+static lv_obj_t *s_usage_arc, *s_usage_label; /* V1.0.24 usage ring */
+static int s_usage_shown = -2;
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 static lv_obj_t *s_call, *s_call_icon, *s_call_ring;
 #endif
@@ -171,7 +173,6 @@ void muse_home_geom(int w, int h, bool round, int corner_px, muse_home_geom_t *g
         if (0.45 * s <= 64 * c && 64 * c <= 0.55 * s) cell = c;
     }
     if (!cell) cell = clampi((int)(0.55 * s / 64), 1, 11);
-    if (64 * cell > MUSE_PIXEL_MAX_PX) cell = MUSE_PIXEL_MAX_PX / 64;   /* the largest the renderer draws */
     g->muse_px = 64 * cell;
     g->hold_d = pr(216.0 / 466.0 * s);
     g->button_d = clampi((int)ceil(92 * k), 44, 1000);
@@ -217,22 +218,15 @@ static bool s_muted;
 static lv_timer_t *s_flash_timer;
 static bool s_flash_on = true;
 
-/* The board's Muse build uses Wi-Fi (the BLE-only builds never show it). A
- * program with more than one board in it (the simulator) sets it per board. */
+/* The board's Muse build uses Wi-Fi (the BLE-only builds never show it).
+ * Weak: the simulator says per board. */
+__attribute__((weak)) bool muse_home_wifi_build(void)
+{
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
-static bool s_wifi_build;
+    return false;
 #else
-static bool s_wifi_build = true;
+    return true;
 #endif
-
-void muse_home_set_wifi_build(bool wifi)
-{
-    s_wifi_build = wifi;
-}
-
-bool muse_home_wifi_build(void)
-{
-    return s_wifi_build;
 }
 
 static void build_battery(lv_obj_t *p, int x, int y)
@@ -461,11 +455,9 @@ void muse_ui_notify_low_battery(int pct, muse_battery_level_t level)
 {
     (void)pct;
     if (level == MUSE_BATTERY_LEVEL_WARN10) {
-        /* Once per discharge: an owner's caption, which research activity and
-         * a pending hint never cost the user (muse_state.h). */
-        (void)muse_state_set_caption_owned("Low battery");
+        muse_state_set_caption("Low battery");
     } else if (level == MUSE_BATTERY_LEVEL_CRITICAL) {
-        (void)muse_state_set_caption_owned("Battery empty, turning off");
+        muse_state_set_caption("Battery empty, turning off");
     }
 }
 
@@ -631,6 +623,7 @@ void muse_home_touch_lost(void)
 
 static void show_speaker(void)
 {
+    if (!s_spk || !s_spk_icon) return; /* V1.0.24: usage ring instead */
     bool on = muse_settings_speaker_on();
     lv_obj_set_style_bg_color(s_spk, lv_color_hex(on ? COLOR_SPEAKER : COLOR_MUTED), 0);
     muse_icon_set(s_spk_icon, on ? MUSE_ICON_VOLUME_UP : MUSE_ICON_VOLUME_OFF,
@@ -742,7 +735,7 @@ static void slider_open(void)
 
 bool muse_home_volume_by(const char *by)
 {
-    if (!s_root || !s_spk || s_locked) {
+    if (!s_root || s_locked) {
         /* No Speaker here (a board without one), or the passcode's locked
          * face (no Speaker, and any touch opens the keypad): the
          * caller says it on the caption line instead. */
@@ -757,26 +750,6 @@ bool muse_home_volume_by(const char *by)
 int muse_home_top_h(void)
 {
     return s_root ? s_g.batt_h : 0;
-}
-
-static void on_speaker(lv_event_t *e)
-{
-    if (call_controls_take()) {
-        return;
-    }
-    switch (lv_event_get_code(e)) {
-    case LV_EVENT_SHORT_CLICKED:
-        slider_open();
-        break;
-    case LV_EVENT_LONG_PRESSED: {
-        bool on = !muse_settings_speaker_on();
-        muse_settings_set_speaker_on(on);   /* reported to the app as speaker_volume */
-        show_speaker();
-        break;
-    }
-    default:
-        break;
-    }
 }
 
 /* ---- Call: 600 ms long press with a filling ring ----------------- */
@@ -1001,11 +974,31 @@ void muse_home_build(lv_obj_t *face, const muse_home_geom_t *g)
     }
 
     if (muse_board->audio_init) {
-        s_spk = button_disc(s_root, -g->button_x, g->button_y, g->button_d, COLOR_SPEAKER);
-        s_spk_icon = muse_icon_create(s_spk, MUSE_ICON_VOLUME_UP, muse_icon_button_glyph(g->button_d), 0xffffff);
-        lv_obj_add_event_cb(s_spk, on_speaker, LV_EVENT_SHORT_CLICKED, NULL);
-        lv_obj_add_event_cb(s_spk, on_speaker, LV_EVENT_LONG_PRESSED, NULL);
-        show_speaker();
+        /* V1.0.24: the volume disc becomes the account-usage ring
+         * (arc = % used, centre = reset date). Volume stays on the
+         * centre drag and Settings > Sound. */
+        s_usage_arc = lv_arc_create(s_root);
+        lv_obj_set_size(s_usage_arc, g->button_d, g->button_d);
+        lv_obj_align(s_usage_arc, LV_ALIGN_CENTER, -g->button_x, g->button_y);
+        lv_arc_set_rotation(s_usage_arc, 270);
+        lv_arc_set_bg_angles(s_usage_arc, 0, 360);
+        lv_arc_set_range(s_usage_arc, 0, 100);
+        lv_arc_set_value(s_usage_arc, 0);
+        lv_obj_remove_style(s_usage_arc, NULL, LV_PART_KNOB);
+        lv_obj_remove_flag(s_usage_arc, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_arc_width(s_usage_arc, 8, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(s_usage_arc, 8, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(s_usage_arc, lv_color_hex(0x2e2552), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(s_usage_arc, lv_color_hex(0x8b84a8), LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(s_usage_arc, true, LV_PART_INDICATOR);
+        s_usage_label = lv_label_create(s_root);
+        lv_obj_set_style_text_font(s_usage_label, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(s_usage_label, lv_color_hex(COLOR_TEXT), 0);
+        lv_obj_set_style_text_align(s_usage_label, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(s_usage_label, "--");
+        lv_obj_align(s_usage_label, LV_ALIGN_CENTER, -g->button_x, g->button_y);
+        lv_obj_remove_flag(s_usage_label, LV_OBJ_FLAG_CLICKABLE);
+        s_usage_shown = -2;
     }
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     if (muse_call_supported()) {
@@ -1232,29 +1225,13 @@ void muse_home_tick(const muse_home_state_t *st)
     }
     set_label(s_time, buf);
 
-    /* The state line: a fresh caption, else the link's state, else the date.
-     * The read stays unconditional, so a reply caption's turn flag is taken
-     * when it is written (the locked home hides a turn's reply whenever it
-     * shows); covered (Settings, the keypad, an app, an image over the face),
-     * the display window and a pending hint's stay start at the first show,
-     * and a repeated write of the same text re-arms the window. */
+    /* The state line: a fresh caption, else the link's state, else the date. */
     uint32_t now = lv_tick_get();
-    static bool s_caption_waiting;
-    static uint32_t s_caption_writes_seen;
-    uint32_t writes = muse_state_caption_writes();
-    bool rewritten = writes != s_caption_writes_seen;
-    s_caption_writes_seen = writes;
     if (muse_state_caption(s_caption, sizeof(s_caption), &s_caption_version)) {
+        s_caption_at = now;
         muse_mode_t m = muse_state_mode(NULL);
         s_caption_turn = m == MUSE_MODE_THINKING || m == MUSE_MODE_SPEAKING;
         muse_text_sentence_case(s_caption);   /* captions in sentence case */
-        s_caption_waiting = true;
-    } else if (rewritten && s_caption[0]) {
-        s_caption_waiting = true;   /* written again, the same text: asked again */
-    }
-    if (st->on_show && s_caption_waiting) {
-        s_caption_at = now;
-        s_caption_waiting = false;
     }
     const char *line;
     uint32_t color = COLOR_DIM;
@@ -1267,9 +1244,6 @@ void muse_home_tick(const muse_home_state_t *st)
     if (s_caption[0] && lv_tick_diff(now, s_caption_at) < CAPTION_SHOW_MS && !(s_locked && s_caption_turn)) {
         line = s_caption;
         color = COLOR_TEXT;
-        if (st->on_show) {
-            muse_state_caption_shown();   /* the state line has it on show: a pending hint's stay runs */
-        }
     } else if (!st->token) {
         line = "";   /* not set up: the name has the date line */
     } else if (st->link) {
@@ -1302,15 +1276,25 @@ void muse_home_tick(const muse_home_state_t *st)
     set_label(s_name, name);
     set_label(s_state, st->token ? "" : no_sdk_token ? "SDK token needed" : "Open Muse app");   /* keyed on the stored token, not the clock */
 
-    if (s_spk) {
-        static int shown = -1;
-        int on = muse_settings_speaker_on();
-        if (on != shown) {
-            shown = on;
-            show_speaker();
+    muse_usage_poll();
+    if (s_usage_arc) {
+        int pct = -1;
+        char reset[8] = "";
+        bool have = muse_usage_get(&pct, reset, sizeof(reset));
+        int key = have ? pct : -1;
+        if (key != s_usage_shown) {
+            s_usage_shown = key;
+            lv_arc_set_value(s_usage_arc, have ? pct : 0);
+            uint32_t col = !have ? 0x6e6884
+                           : pct < 60 ? 0x9a93b8
+                           : pct < 85 ? 0xbfb8d4 : 0xb85c5c; /* V1.0.36 grey-violet */
+            lv_obj_set_style_arc_color(s_usage_arc, lv_color_hex(col), LV_PART_INDICATOR);
+            char buf[24];
+            if (have) snprintf(buf, sizeof(buf), "%s\n%d%%", reset, pct);
+            else snprintf(buf, sizeof(buf), "--");
+            lv_label_set_text(s_usage_label, buf);
+            lv_obj_align(s_usage_label, LV_ALIGN_CENTER, -s_g.button_x, s_g.button_y);
         }
-        /* Speaker stays where the home has it, set up or not:
-         * it's the device's own volume. */
     }
     if (s_slider_box && !lv_obj_has_flag(s_slider_box, LV_OBJ_FLAG_HIDDEN) &&
         lv_tick_elaps(s_slider_touched) > SLIDER_SHOW_MS && !lv_obj_has_state(s_slider, LV_STATE_PRESSED)) {

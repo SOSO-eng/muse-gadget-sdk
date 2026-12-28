@@ -41,6 +41,8 @@
 #include "muse_audio.h"
 #include "muse_battery.h"
 #include "muse_ble.h"
+#include "muse_crashlog.h"
+#include "muse_usage.h"
 #include "muse_board.h"
 #include "muse_touch.h"
 #include "muse_chat.h"
@@ -58,7 +60,9 @@
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_tts.h"
+#include "muse_poker.h"   /* V1.0.38 Poker ambience switch */
 #include "muse_ota.h"
+#include "muse_pages.h"
 #include "muse_ss.h"
 #include "muse_portal.h"
 #include "muse_type.h"
@@ -263,7 +267,8 @@ static lv_obj_t *s_weather, *s_weatherxm;
 #if CONFIG_MUSE_AVATAR_SYNC
 static lv_obj_t *s_avatar, *s_avatar_source, *s_avatar_status, *s_home_avatar, *s_avatar_refresh;
 #endif
-static lv_obj_t *s_talk, *s_aboutp, *s_dev, *s_tests, *s_vib;
+static lv_obj_t *s_talk, *s_aboutp, *s_dev, *s_tests, *s_vib, *s_crashp, *s_usagep;
+static lv_obj_t *s_swipep;   /* Swipe pages (V1.0.1) */
 static lv_obj_t *s_passp, *s_pass_lockp;                   /* Passcode and its Lock */
 static lv_obj_t *s_facep;                                   /* Watch face */
 static lv_obj_t *s_about_reset;
@@ -514,6 +519,9 @@ static void on_gesture(lv_event_t *e)
         return;
     }
     if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_RIGHT) {
+        if (muse_ui_seq_owns_right_swipe()) {
+            return;   /* V1.0.1: the sequence advances at lift; BACK returns */
+        }
         lv_indev_wait_release(lv_indev_active());
         go_back();
     }
@@ -1051,8 +1059,8 @@ static void drop(lv_obj_t *p)
     }
     forget_controls(p);   /* the bench's named controls never point into a freed page */
     lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
-                                 &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
-                                 &s_facep, &s_proxy, &s_sspage, &s_ssmethod, &s_portalpage, &s_netpage,
+                                 &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_crashp, &s_usagep, &s_passp, &s_pass_lockp,
+                                 &s_facep, &s_proxy, &s_sspage, &s_ssmethod, &s_portalpage, &s_netpage, &s_swipep,
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
 #endif
@@ -1078,8 +1086,8 @@ static void vib_leave(void);
 static void drop_all_but(lv_obj_t *keep)
 {
     lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
-                                 &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
-                                 &s_facep, &s_proxy, &s_sspage, &s_ssmethod, &s_portalpage, &s_netpage,
+                                 &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_crashp, &s_usagep, &s_passp, &s_pass_lockp,
+                                 &s_facep, &s_proxy, &s_sspage, &s_ssmethod, &s_portalpage, &s_netpage, &s_swipep,
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
 #endif
@@ -1444,6 +1452,30 @@ static void on_wifi_sw(lv_event_t *e)
     muse_settings_set_wifi_on(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
+/* V1.0.30: Keep connected duration slider (like Volume), discrete stops. */
+static const int KEEP_CONN_STOPS[] = {2, 5, 10, 15, 30};
+#define KEEP_CONN_N ((int)(sizeof(KEEP_CONN_STOPS) / sizeof(KEEP_CONN_STOPS[0])))
+static lv_obj_t *s_keep_conn_sl, *s_keep_conn_val;
+static int keep_conn_index(int min)
+{
+    int best = 0;
+    for (int i = 0; i < KEEP_CONN_N; i++)
+        if (KEEP_CONN_STOPS[i] <= min) best = i;
+    return best;
+}
+static void on_keep_conn_sl(lv_event_t *e)
+{
+    int idx = lv_slider_get_value(s_keep_conn_sl);
+    if (idx < 0) idx = 0;
+    if (idx >= KEEP_CONN_N) idx = KEEP_CONN_N - 1;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d min", KEEP_CONN_STOPS[idx]);
+    set_text(s_keep_conn_val, buf);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_keep_conn_min(KEEP_CONN_STOPS[idx]);
+    }
+}
+
 /* Built-in Shadowsocks client form (v8): Settings > Wi-Fi > Shadowsocks,
  * like a phone app. Shares the same NVS config as the >ss.* console
  * commands; the password is only ever shown masked. */
@@ -1506,6 +1538,7 @@ static void on_ss_method(lv_event_t *e)
 {
     (void)e;
     lv_obj_t *list;
+    if (s_ssmethod) drop(s_ssmethod);   /* V1.0.15: re-entry leaked the old tree */
     s_ssmethod = page(s_tile, "METHOD", true, &list);
     muse_ss_config_t cfg;
     muse_ss_get_config(&cfg);
@@ -1528,6 +1561,7 @@ static void on_ss_open(lv_event_t *e)
 {
     (void)e;
     lv_obj_t *list;
+    if (s_sspage) drop(s_sspage);   /* V1.0.15: re-entry leaked the old tree */
     s_sspage = page(s_tile, "SHADOWSOCKS", true, &list);
     muse_ss_config_t cfg;
     muse_ss_get_config(&cfg);
@@ -1613,6 +1647,7 @@ static void on_portal_open(lv_event_t *e)
 {
     (void)e;
     lv_obj_t *list;
+    if (s_portalpage) drop(s_portalpage);   /* V1.0.15: re-entry leaked the old tree */
     s_portalpage = page(s_tile, "PORTAL LOGIN", true, &list);
     muse_portal_config_t cfg;
     muse_portal_get_config(&cfg);
@@ -1805,6 +1840,7 @@ static void on_wifi_saved_long(lv_event_t *e)
     strlcpy(s_net_ssid, s_saved[i].ssid, sizeof(s_net_ssid));
     s_net_forget_armed_us = 0;
     lv_obj_t *list;
+    if (s_netpage) drop(s_netpage);   /* V1.0.15: re-entry leaked the old tree */
     s_netpage = page(s_tile, "NETWORK", true, &list);
     note(list, s_net_ssid);
     button(list, "Connect", COLOR_OK, on_net_connect, NULL);
@@ -1872,6 +1908,7 @@ static void open_proxy(const char *ssid) {
     muse_link_wifi_proxy_get(s_proxy_ssid, &s_proxy_edit);
     s_proxy_saving = false;
     lv_obj_t *list;
+    if (s_proxy) drop(s_proxy);   /* V1.0.15: re-entry leaked the old tree */
     s_proxy = page(s_tile, "PROXY", true, &list);
     note(list, s_proxy_ssid);
     row(list, NULL, "Configure Proxy", &s_proxy_mode, on_proxy_mode, NULL);
@@ -2013,6 +2050,15 @@ static void build_wifi_page(lv_obj_t *tile)
     s_shown_scan_gen = UINT32_MAX;   /* the lists start empty */
     s_saved_n = -1;
     s_wifi_sw = switch_row(list, "Wi-Fi", muse_settings_wifi_on(), on_wifi_sw);
+    s_keep_conn_sl = slider(list, "Keep connected", 0, KEEP_CONN_N - 1,
+                            keep_conn_index(muse_settings_keep_conn_min()),
+                            &s_keep_conn_val, on_keep_conn_sl);
+    {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d min", muse_settings_keep_conn_min());
+        set_text(s_keep_conn_val, buf);
+    }
+    note(list, "How long Wi-Fi stays connected after the screen goes dark. Longer: wake is instant. Shorter: saves battery, wake reconnects.");
     row(list, NULL, "Shadowsocks", &s_ss_val, on_ss_open, NULL);
     note(list, "Tap Shadowsocks to fill in your server and connect. On: ordinary Wi-Fi works without the phone hotspot proxy.");
     row(list, NULL, "Portal login", &s_portal_val, on_portal_open, NULL);
@@ -2305,6 +2351,14 @@ static void on_speaker_sw(lv_event_t *e)
 
 /* Spoken replies via the TTS relay; the same NVS switch as >tts.on/off.
  * Turning it on chirps so the change is audible at once. */
+#if CONFIG_MUSE_LATEST_REPLY && CONFIG_MUSE_HATCH
+static void on_poker_amb_sw(lv_event_t *e)
+{
+    muse_poker_ambient_set_enabled(
+        lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+#endif
+
 static void on_tts_sw(lv_event_t *e)
 {
     bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
@@ -2457,6 +2511,11 @@ static void build_sound_page(lv_obj_t *tile)
         s_vol_sl = slider(list, "Volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
         s_tts_sw = switch_row(list, "Voice replies", muse_tts_enabled(), on_tts_sw);
         note(list, "Reads Muse's replies aloud through your TTS relay. Off: text only, at reading pace.");
+#if CONFIG_MUSE_LATEST_REPLY && CONFIG_MUSE_HATCH
+        switch_row(list, "Poker ambience", muse_poker_ambient_enabled(),
+                   on_poker_amb_sw);
+        note(list, "During a poker game Pikachu senses table mood from volume only. No audio is saved or uploaded.");
+#endif
     }
     s_gain_sl = slider(list, "Mic gain", 0, MUSE_MIC_GAIN_MAX / 3, muse_settings_mic_gain() / 3, &s_gain_val, on_gain);
 
@@ -3241,6 +3300,9 @@ static void on_restart_row(lv_event_t *e)
 /* ---------- Developer (only in developer mode) ---------- */
 
 static lv_obj_t *s_dev_heap, *s_dev_up, *s_dev_restart_lbl, *s_dev_sw, *s_dev_tests, *s_tests_vib;
+static lv_obj_t *s_dev_crash, *s_dev_crash_lbl, *s_dev_upload_lbl;   /* V1.0.19/20 crash context */
+static void build_crash_page(lv_obj_t *tile);
+static void build_usage_page(lv_obj_t *tile);   /* V1.0.32 */
 /* Developer > Tests > Ask Muse for an image (muse_link_image_*): its button
  * and the line under it. */
 static lv_obj_t *s_tests_img, *s_tests_img_lbl, *s_tests_img_note;
@@ -3249,6 +3311,8 @@ static void build_dev_page(lv_obj_t *tile);
 static void build_tests_page(lv_obj_t *tile);
 static const page_t DEV = { &s_dev, build_dev_page, NULL };
 static const page_t TESTS = { &s_tests, build_tests_page, &DEV };
+static const page_t CRASHLOG = { &s_crashp, build_crash_page, &DEV };
+static const page_t USAGELOG = { &s_usagep, build_usage_page, &DEV };   /* V1.0.32 */
 
 /* The board's vibration actuator, where the haptics engine runs one
  * (the page only on gadgets with one). */
@@ -3306,6 +3370,54 @@ static void on_dev_sw(lv_event_t *e)
     }
 }
 
+/* V1.0.20: the full log is readable on the badge (scrollable page)
+ * and uploadable to the relay for Muse -- "Printed to serial" left
+ * the user with no way to send it. Serial export stays as fallback. */
+static void build_crash_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_crashp = page(tile, "Crash log", true, &list);
+    lv_obj_t *l = label(list, &lv_font_montserrat_14, COLOR_TEXT,
+                        muse_crashlog_text());
+    lv_obj_set_width(l, lv_pct(100));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_pad_hor(l, 10, 0);
+    note(list, "Upload sends this log to your relay for Muse. "
+               "Serial: >crashlog");
+}
+
+/* V1.0.32: usage-fetch diagnostic log readable on-device, so a
+ * photo can carry it when the upload itself is what fails.
+ * Built fresh on entry (pages drop on back), scrollable. */
+static void build_usage_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_usagep = page(tile, "Usage log", true, &list);
+    lv_obj_t *l = label(list, &lv_font_montserrat_14, COLOR_TEXT,
+                        muse_usage_diag_text());
+    lv_obj_set_width(l, lv_pct(100));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_pad_hor(l, 10, 0);
+    note(list, "Usage ring fetch log. Upload crash log sends it too.");
+}
+
+static void on_dev_crash_upload(lv_event_t *e)
+{
+    (void)e;
+    muse_crashlog_print();   /* serial copy too, harmless */
+    muse_crashlog_upload();
+    set_text(s_dev_upload_lbl, "Uploading...");
+}
+
+static void on_dev_crash_clear(lv_event_t *e)
+{
+    (void)e;
+    muse_crashlog_clear();
+    set_text(s_dev_crash, "none");
+}
+
 static void build_dev_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
@@ -3315,6 +3427,28 @@ static void build_dev_page(lv_obj_t *tile)
     s_dev_sw = switch_row(list, "Developer mode", muse_settings_developer(), on_dev_sw);
     s_dev_heap = dev_row(list, "Free memory");
     s_dev_up = dev_row(list, "Up");
+    /* V1.0.19: last crash context lives here, not on About. The row
+     * wraps (dev_row never cuts diagnostics); the button prints the
+     * full event ring to serial for Muse to read. */
+    s_dev_crash = dev_row(list, "Last crash");
+    {
+        char buf[192];
+        muse_crashlog_summary(buf, sizeof(buf));
+        set_text(s_dev_crash, buf);
+    }
+    {
+        lv_obj_t *v;
+        row(list, NULL, "Crash log", &v, on_nav, (void *)&CRASHLOG);
+        set_text(v, "View");
+    }
+    {
+        lv_obj_t *v;
+        row(list, NULL, "Usage log", &v, on_nav, (void *)&USAGELOG);
+        set_text(v, "View");
+    }
+    button(list, "Upload crash log", COLOR_ACCENT, on_dev_crash_upload,
+           &s_dev_upload_lbl);
+    button(list, "Clear crash log", COLOR_DANGER, on_dev_crash_clear, NULL);
     /* Tests: only when the gadget has one (Vibration with an actuator, Ask
      * Muse for an image with the device session's picture test). */
     bool vib = vib_caps(NULL), img = muse_link_image_test();
@@ -3338,6 +3472,11 @@ static void tick_dev(void)
     int64_t up = esp_timer_get_time() / 1000000;
     snprintf(buf, sizeof(buf), "%d h %02d min", (int)(up / 3600), (int)(up / 60 % 60));
     set_text(s_dev_up, buf);
+    if (s_dev_upload_lbl) {
+        char st[96];
+        muse_crashlog_upload_status(st, sizeof(st));
+        set_text(s_dev_upload_lbl, st);
+    }
     if (s_dev_restart_us && esp_timer_get_time() - s_dev_restart_us >= 3000000) {
         s_dev_restart_us = 0;
         set_text(s_dev_restart_lbl, "Restart");
@@ -3557,6 +3696,7 @@ static void forget_controls(lv_obj_t *p)
         s_fw_taps = 0;
     } else if (p == s_dev) {
         s_dev_sw = s_dev_tests = NULL;
+        s_dev_crash = s_dev_upload_lbl = NULL;
     } else if (p == s_passp) {
         s_pass_on = s_pass_sw = s_pass_change = s_pass_lock = s_pass_lock_val = NULL;
     } else if (p == s_pass_lockp) {
@@ -4107,6 +4247,101 @@ static const page_t FACE = { &s_facep, build_face_page, NULL };
 static const page_t BATTERY = { &s_battery, build_battery_page, NULL };
 static const page_t TALK = { &s_talk, build_talk_page, NULL };
 static const page_t ABOUT = { &s_aboutp, build_about_page, NULL };
+
+/* ---------- Swipe pages: customize the right-swipe sequence ---------- */
+
+static void build_swipe_page(lv_obj_t *tile);
+static const page_t SWIPEP = { &s_swipep, build_swipe_page, NULL };
+static void swipe_page_rebuild(void)
+{
+    lv_obj_t *old = s_swipep;
+    s_swipep = NULL;
+    build_swipe_page(s_tile);
+    show(s_swipep);
+    s_page = &SWIPEP;
+    if (old) {
+        lv_obj_delete_async(old);
+    }
+}
+
+static void on_swipe_page_sw(lv_event_t *e)
+{
+    muse_page_id_t id = (muse_page_id_t)(intptr_t)lv_event_get_user_data(e);
+    bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    if (!muse_pages_seq_set(id, on)) {
+        /* The last page stays: rebuild so the switch shows the truth. */
+    }
+    swipe_page_rebuild();
+}
+
+static void on_swipe_page_move(lv_event_t *e)
+{
+    intptr_t v = (intptr_t)lv_event_get_user_data(e);
+    muse_pages_seq_move((muse_page_id_t)(v >> 1), (v & 1) ? 1 : -1);
+    swipe_page_rebuild();
+}
+
+/* Every function page: its place in the sequence (or off), a switch to
+ * include it, and up/down to order it. Changes save to NVS at once. */
+static void build_swipe_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_swipep = page(tile, "Swipe pages", true, &list);
+    note(list, "Right-swipe pages from home, in order.");
+    (void)muse_pages_seq_count();   /* load first: seq_index alone doesn't */
+    /* Display order (V1.0.7): Settings, then Poker, then the rest.
+     * Registry order put Poker last, below the fold under tall rows and
+     * a long note, so its switch looked missing. */
+    static const muse_page_id_t order[] = {
+        MUSE_PAGE_SETTINGS, MUSE_PAGE_POKER, MUSE_PAGE_WIFI,
+        MUSE_PAGE_SOUND, MUSE_PAGE_DISPLAY, MUSE_PAGE_ABOUT,
+    };
+    for (unsigned oi = 0; oi < sizeof(order) / sizeof(order[0]); oi++) {
+        int i = order[oi];
+        if (!muse_page_seq_allowed((muse_page_id_t)i)) {
+            continue;
+        }
+        muse_page_id_t id = (muse_page_id_t)i;
+        int at = muse_pages_seq_index(id);
+        lv_obj_t *c = card(list, false);
+        char text[40];
+        if (at >= 0) {
+            snprintf(text, sizeof(text), "%d. %s", at + 1, muse_page_name(id));
+        } else {
+            snprintf(text, sizeof(text), "%s", muse_page_name(id));
+        }
+        lv_obj_t *t = label(c, s_font_label, at >= 0 ? COLOR_TEXT : COLOR_DIM, text);
+        lv_obj_set_flex_grow(t, 1);
+        if (at >= 0) {
+            const char *arrows[2] = { LV_SYMBOL_UP, LV_SYMBOL_DOWN };
+            for (int d = 0; d < 2; d++) {
+                lv_obj_t *b = lv_button_create(c);
+                lv_obj_remove_style_all(b);
+                lv_obj_set_size(b, 44, 44);
+                lv_obj_set_style_radius(b, 22, 0);
+                lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+                muse_theme_set_style_bg_color(b, lv_color_hex(0x3a3358), 0);
+                muse_theme_set_style_bg_color(b, lv_color_hex(COLOR_CARD_PRESSED), LV_STATE_PRESSED);
+                lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_t *l = label(b, &lv_font_montserrat_16, COLOR_TEXT, arrows[d]);
+                lv_obj_center(l);
+                lv_obj_remove_flag(l, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_add_event_cb(b, on_swipe_page_move, LV_EVENT_CLICKED,
+                                    (void *)(intptr_t)((i << 1) | d));
+            }
+        }
+        lv_obj_t *sw = lv_switch_create(c);
+        lv_obj_set_size(sw, 72, 40);
+        muse_theme_set_style_bg_color(sw, lv_color_hex(0x3a3358), LV_PART_MAIN);
+        muse_theme_set_style_bg_color(sw, lv_color_hex(COLOR_OK), LV_PART_INDICATOR | LV_STATE_CHECKED);
+        if (at >= 0) {
+            lv_obj_add_state(sw, LV_STATE_CHECKED);
+        }
+        lv_obj_add_event_cb(sw, on_swipe_page_sw, LV_EVENT_VALUE_CHANGED, (void *)(intptr_t)i);
+    }
+    note(list, "At least one page stays on.");
+}
+
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 static const page_t WEATHER = { &s_weather, build_weather_page, NULL };
 static const page_t WEATHERXM = { &s_weatherxm, build_weatherxm_page, NULL };
@@ -4178,6 +4413,7 @@ static void build_home(lv_obj_t *tile)
     s_home_face = icon_row(list, MUSE_ICON_DISPLAY, "Watch face", NULL, on_nav, (void *)&FACE);
     lv_obj_set_flag(s_home_face, LV_OBJ_FLAG_HIDDEN, !muse_link_face_available());
     icon_row(list, MUSE_ICON_DISPLAY, "Display", &s_home_sleep, on_nav, (void *)&SLEEP);
+    row(list, LV_SYMBOL_RIGHT, "Swipe pages", NULL, on_nav, (void *)&SWIPEP);
 #if CONFIG_MUSE_UI_THEME
     row(list, LV_SYMBOL_IMAGE, "Appearance", &s_home_appearance, on_nav, (void *)&APPEARANCE);
 #endif

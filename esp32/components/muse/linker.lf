@@ -40,5 +40,15 @@ entries:
         muse_turn_dot (muse_extram_bss)
         muse_mic_ring (muse_extram_bss)
         muse_lvgl_hold (muse_extram_bss)
+        # V1.0.15: badge feature statics. muse_poker alone held ~37.5 KB
+        # internal .bss (Pikachu image buffer + audio out). None of these
+        # run in ISR or on a flash-write path; muse_ota deliberately stays
+        # internal (its worker stack must survive cache-off flash writes).
+        muse_poker (muse_extram_bss)
+        muse_tts (muse_extram_bss)
+        muse_ss (muse_extram_bss)
+        muse_portal (muse_extram_bss)
+        muse_pages (muse_extram_bss)
+        muse_usage (muse_extram_bss)
     else:
         * (default)

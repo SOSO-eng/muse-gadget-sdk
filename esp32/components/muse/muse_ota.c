@@ -25,8 +25,13 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "psa/crypto.h"
+#include "muse_chat.h"
+#include "muse_crashlog.h"
+#include "muse_poker.h"
 #include "muse_portal.h"
 #include "muse_ss.h"
+#include "muse_state.h"
+#include "nvs.h"
 #include "muse_wifi.h"
 #include "muse_tts.h"
 #include "network_proxy_tls.h"
@@ -43,6 +48,19 @@ static atomic_bool s_busy = false;
 static atomic_bool s_install = false;
 static SemaphoreHandle_t s_wake;
 static TaskHandle_t s_worker;
+/* The worker stack is reserved at link time (DRAM .bss), not allocated
+ * on the first Check tap. Lazy allocation needed one contiguous 16 KB
+ * internal-RAM block; after normal use (session, poker page, TTS,
+ * LVGL's many <=1 KB internal allocations) the heap is fragmented
+ * below that even when total free is ample, and every tap failed with
+ * "out of memory" until a restart -- repeatedly, across v11/v14
+ * threshold tuning, because the gate was never the failing step:
+ * creating the worker was (V1.0.8 -> V1.0.9 report). Static
+ * reservation costs the same 16 KB the worker held once created, but
+ * from boot, so fragmentation can never lock OTA out. */
+static StackType_t s_worker_stack[WORKER_STACK / sizeof(StackType_t)];
+static StaticTask_t s_worker_tcb;
+static StaticSemaphore_t s_wake_buf;
 static char s_status[128] = "Custom firmware " MUSE_CUSTOM_FW_ID
                             ". Tap Check for update; installs from your relay server.";
 static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -72,6 +90,57 @@ bool muse_ota_busy(void)
     return atomic_load(&s_busy);
 }
 
+/* Shed everything that competes for internal RAM before dialling:
+ * poker feedback/flip-draw (its speak() can hold the shared TTS
+ * worker for tens of seconds), TTS itself, the portal auto-login
+ * worker, and ALL SS relay connections (each holds a 5120-byte
+ * internal-RAM stack; owners reconnect by themselves and the update
+ * dials a fresh one). Order matters: cancel TTS first, then close
+ * the relay connections to unblock a fetch stuck in a slow read
+ * (25 s first-byte window since V1.0.9), then wait for the TTS
+ * worker to actually finish -- cancel alone is asynchronous and the
+ * old shed never waited, so a poker/conversation fetch could still
+ * be holding its relay stack when the memory gate was measured.
+ * resume_competitors() ends the episode. */
+static void shed_competitors(void)
+{
+    muse_chat_auto_pause(true);   /* no session redial during the episode */
+    muse_poker_ota_suspend(true);
+    muse_tts_cancel();
+    muse_portal_suspend();
+    for (int i = 0; i < 90 && muse_portal_busy(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));   /* one portal HTTP timeout max */
+    }
+    int closed = muse_ss_close_all();
+    muse_tts_wait_idle(5000);
+    /* Wait for relay tasks to actually exit (setup-phase conns can sit in
+     * dial() up to 10 s); measuring the gate mid-churn is what made every
+     * Check read less free than the last. Bounded at 11 s. */
+    for (int i = 0; closed > 0 && i < 110 && muse_ss_conn_count() > 0; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+static void resume_competitors(void)
+{
+    muse_chat_auto_pause(false);
+    muse_portal_resume();
+    muse_poker_ota_suspend(false);
+}
+
+static void *cjson_psram_malloc(size_t n)
+{
+    return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static void set_oom_status(void)
+{
+    set_status("Failed: out of memory (free %uK, largest %uK). "
+               "Restart, tap Check once, then wait.",
+               (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+               (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+}
+
 /* Relay base: the TTS URL minus its /v1/audio/speech path. */
 static bool relay_base(char *base, size_t cap, char *token, size_t token_cap)
 {
@@ -96,6 +165,7 @@ static bool relay_base(char *base, size_t cap, char *token, size_t token_cap)
 /* GET with the relay token through the active proxy. Caller cleans up the
  * client and destroys the transport after. NULL on setup failure. */
 static esp_http_client_handle_t http_get(const char *url, const char *token,
+                                         long range_from,
                                          esp_transport_handle_t *transport_out)
 {
     *transport_out = NULL;
@@ -111,8 +181,8 @@ static esp_http_client_handle_t http_get(const char *url, const char *token,
     esp_http_client_config_t cfg = {
         .url = url,
         .timeout_ms = READ_TIMEOUT_MS,
-        .buffer_size = 4096,
-        .buffer_size_tx = 1024,
+        .buffer_size = 2048,
+        .buffer_size_tx = 512,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .disable_auto_redirect = true,
     };
@@ -136,6 +206,11 @@ static esp_http_client_handle_t http_get(const char *url, const char *token,
         esp_http_client_set_header(c, "Authorization", auth);
         memset(auth, 0, sizeof(auth));
     }
+    if (range_from > 0) {   /* V1.0.21 resume: ask for the tail only */
+        char range[48];
+        snprintf(range, sizeof(range), "bytes=%ld-", range_from);
+        esp_http_client_set_header(c, "Range", range);
+    }
     *transport_out = transport;
     return c;
 }
@@ -153,7 +228,7 @@ static int fetch_manifest(const char *base, const char *token, manifest_t *out)
     char url[384];
     snprintf(url, sizeof(url), "%s/ota/manifest.json", base);
     esp_transport_handle_t transport;
-    esp_http_client_handle_t c = http_get(url, token, &transport);
+    esp_http_client_handle_t c = http_get(url, token, 0, &transport);
     int result = -1;
     char *body = NULL;
     size_t got = 0;
@@ -173,6 +248,13 @@ static int fetch_manifest(const char *base, const char *token, manifest_t *out)
         }
         if (body && got > 0) {
             body[got] = '\0';
+            static bool hooks_set;
+            if (!hooks_set) {
+                cJSON_Hooks hooks = { .malloc_fn = cjson_psram_malloc,
+                                      .free_fn = heap_caps_free };
+                cJSON_InitHooks(&hooks);
+                hooks_set = true;
+            }
             cJSON *root = cJSON_Parse(body);
             if (root) {
                 const cJSON *version = cJSON_GetObjectItem(root, "version");
@@ -208,6 +290,76 @@ static int hexval(char ch)
     return -1;
 }
 
+/* ---- V1.0.21: resumable download ----
+ * Progress (manifest identity + bytes written to the OTA slot) is
+ * persisted in NVS every 128 KB and on failure. A retry whose
+ * manifest still matches sends Range: bytes=<offset>- (the relay's
+ * aiohttp FileResponse answers 206; verified on host) and continues
+ * with esp_ota_resume(), which does not erase the slot. The saved
+ * offset trails the true write position by up to 128 KB; rewriting
+ * those identical bytes is safe (sequential-write erase only touches
+ * sectors ahead, and NOR rewrite of identical data is idempotent).
+ * The already-written prefix is re-hashed from flash so the final
+ * SHA-256 still covers the whole image; any mismatch clears the
+ * saved state and the next attempt starts fresh. A manifest whose
+ * version/sha/size differs from the saved one also clears it. */
+#define RESUME_NS "ota_resume"
+#define RESUME_SAVE_EVERY (128 * 1024)
+
+typedef struct {
+    char version[64];
+    char sha256[65];
+    long size;
+    long offset;
+    uint32_t part_addr;
+} resume_t;
+
+static bool resume_load(resume_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    nvs_handle_t nvs;
+    if (nvs_open(RESUME_NS, NVS_READONLY, &nvs) != ESP_OK) return false;
+    size_t cap;
+    bool ok = false;
+    cap = sizeof(r->version);
+    if (nvs_get_str(nvs, "version", r->version, &cap) == ESP_OK) {
+        cap = sizeof(r->sha256);
+        int64_t size = 0, offset = 0;
+        uint32_t addr = 0;
+        ok = nvs_get_str(nvs, "sha256", r->sha256, &cap) == ESP_OK &&
+             nvs_get_i64(nvs, "size", &size) == ESP_OK &&
+             nvs_get_i64(nvs, "offset", &offset) == ESP_OK &&
+             nvs_get_u32(nvs, "part", &addr) == ESP_OK;
+        r->size = (long)size;
+        r->offset = (long)offset;
+        r->part_addr = addr;
+    }
+    nvs_close(nvs);
+    return ok && r->offset > 0 && r->size > 0 && r->offset <= r->size;
+}
+
+static void resume_save(const manifest_t *m, long offset, uint32_t part_addr)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(RESUME_NS, NVS_READWRITE, &nvs) != ESP_OK) return;
+    nvs_set_str(nvs, "version", m->version);
+    nvs_set_str(nvs, "sha256", m->sha256);
+    nvs_set_i64(nvs, "size", m->size);
+    nvs_set_i64(nvs, "offset", offset);
+    nvs_set_u32(nvs, "part", part_addr);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void resume_clear(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(RESUME_NS, NVS_READWRITE, &nvs) != ESP_OK) return;
+    nvs_erase_all(nvs);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
 static int download_and_install(const char *base, const char *token,
                                  const manifest_t *m)
 {
@@ -215,7 +367,6 @@ static int download_and_install(const char *base, const char *token,
     if (!strncmp(m->file, "http://", 7) || !strncmp(m->file, "https://", 8)) {
         strlcpy(url, m->file, sizeof(url));
     } else {
-        /* file is a bare name under <base>/ota/; refuse path tricks */
         if (strchr(m->file, '/') || strstr(m->file, "..")) {
             set_status("Failed: bad file name in manifest");
             return 0;
@@ -231,60 +382,45 @@ static int download_and_install(const char *base, const char *token,
         set_status("Failed: image larger than OTA slot");
         return 0;
     }
-    /* Shed everything that competes for internal RAM before
-     * downloading (v12 regression: portal auto-login added a periodic
-     * direct HTTP/TLS episode plus 2 KB of .bss, the session relay
-     * connection's keepalive kept it "not idle" so close_idle shed
-     * nothing, and the gate below failed on every tap, restart or not):
-     * stop TTS, suspend the portal worker and wait out its current
-     * request, and close ALL SS relay connections (each holds a
-     * 5120-byte internal-RAM stack; owners reconnect by themselves and
-     * the download dials a fresh one). Portal resumes when the update
-     * episode ends (worker_task / starter failure path). */
     set_status("Preparing update...");
-    muse_tts_cancel();
-    muse_portal_suspend();
-    for (int i = 0; i < 90 && muse_portal_busy(); i++) {
-        vTaskDelay(pdMS_TO_TICKS(100));   /* one portal HTTP timeout max */
-    }
-    if (muse_ss_close_all() > 0) {
-        vTaskDelay(pdMS_TO_TICKS(400));   /* let relay tasks exit/free */
-    }
-    /* Fail soft, never crash. Actual internal-RAM need from here: the
-     * chunk buffer below (contiguous; 1 KB when memory is tight), one
-     * fresh SS relay task stack (5120, contiguous) when downloading
-     * through SS, plus small structs; HTTP client buffers (4 KB/1 KB)
-     * and TLS go to PSRAM (SPIRAM_MALLOC_ALWAYSINTERNAL=1024,
-     * MBEDTLS_EXTERNAL_MEM_ALLOC). So the real gate is one block that
-     * fits the relay stack (>= 6 KB with overhead) and enough total
-     * free for chunk + relay + structs (>= 16 KB) -- the v11 gate
-     * (largest >= 12 KB and free >= 24 KB) was unreachable once the
-     * portal worker, session and this 16 KB worker stack were all
-     * resident. */
+    shed_competitors();
+    muse_ss_close_all();
+    vTaskDelay(pdMS_TO_TICKS(200));
     size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t int_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     ESP_LOGI(TAG, "download %s: internal free %u largest %u, stack free %u",
              m->version, (unsigned)int_free, (unsigned)int_largest,
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
-    if (int_largest < 6 * 1024 || int_free < 16 * 1024) {
+    if (int_largest < 1536 || int_free < 8 * 1024) {
         set_status("Failed: low memory (free %uK, largest %uK). "
                    "Restart, tap Check once, then wait.",
                    (unsigned)(int_free / 1024),
                    (unsigned)(int_largest / 1024));
         return 0;
     }
-    /* Internal RAM chunk buffer: flash writes disable the cache, so keep
-     * everything the write path touches out of PSRAM. When the largest
-     * block is tight use a 1 KB chunk so the 5120-byte relay stack
-     * still gets a contiguous block when the download dials. */
-    size_t chunk = int_largest >= 12 * 1024 ? CHUNK_BYTES : 1024;
+    size_t chunk = int_largest >= 12 * 1024 ? CHUNK_BYTES
+                   : int_largest >= 4 * 1024 ? 2048 : 512;
     uint8_t *buf = heap_caps_malloc(chunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!buf) {
-        chunk = 1024;
+        chunk = 512;
         buf = heap_caps_malloc(chunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
-    esp_transport_handle_t transport;
-    esp_http_client_handle_t c = http_get(url, token, &transport);
+    /* Resume decision: saved progress for this exact manifest? */
+    resume_t rs;
+    long resume_from = 0;
+    if (resume_load(&rs)) {
+        if (!strcmp(rs.version, m->version) &&
+            !strcmp(rs.sha256, m->sha256) && rs.size == m->size &&
+            rs.part_addr == target->address) {
+            resume_from = rs.offset;
+        } else {
+            resume_clear();   /* manifest changed: start fresh */
+        }
+    }
+    bool verify_only = resume_from > 0 && resume_from == m->size;
+    esp_transport_handle_t transport = NULL;
+    esp_http_client_handle_t c = verify_only
+        ? NULL : http_get(url, token, resume_from, &transport);
     esp_ota_handle_t update = 0;
     bool writing = false;
     int ok = 0;
@@ -299,59 +435,123 @@ static int download_and_install(const char *base, const char *token,
     }
     long total = 0;
     long last_pct = -1;
+    long last_saved = resume_from;
     int64_t deadline = esp_timer_get_time() + DEADLINE_US;
+    int64_t last_poke = 0;
 
-    if (!c || !buf) {
-        set_status("Failed: out of memory");
+    if ((!c && !verify_only) || !buf) {
+        set_oom_status();
         goto done;
     }
-    if (esp_http_client_open(c, 0) != ESP_OK ||
-        esp_http_client_fetch_headers(c) < 0 ||
-        esp_http_client_get_status_code(c) != 200) {
-        int code = esp_http_client_get_status_code(c);
-        if (code == 401 || code == 403) {
-            set_status("Failed: relay rejected token (HTTP %d)", code);
-        } else {
-            set_status("Failed: download did not start (HTTP %d)", code);
-            ok = -1;   /* network not ready / server unreachable: retry */
+    if (!verify_only) {
+        if (esp_http_client_open(c, 0) != ESP_OK ||
+            esp_http_client_fetch_headers(c) < 0) {
+            set_status("Failed: download did not start (HTTP %d)%s",
+                       esp_http_client_get_status_code(c),
+                       resume_from > 0 ? ", progress kept" : "");
+            ok = -1;
+            goto done;
         }
-        goto done;
+        int code = esp_http_client_get_status_code(c);
+        if (resume_from > 0 && code == 200) {
+            /* Server ignored Range: restart from zero this attempt. */
+            ESP_LOGW(TAG, "Range ignored (200), restarting download");
+            resume_from = 0;
+            last_saved = 0;
+            resume_clear();
+        } else if (code != (resume_from > 0 ? 206 : 200)) {
+            if (code == 401 || code == 403) {
+                set_status("Failed: relay rejected token (HTTP %d)", code);
+            } else {
+                set_status("Failed: download did not start (HTTP %d)%s", code,
+                           resume_from > 0 ? ", progress kept" : "");
+                ok = -1;
+            }
+            goto done;
+        }
     }
-    if (esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &update) != ESP_OK) {
+    if (resume_from > 0) {
+        /* Re-hash the prefix already in flash. */
+        long hashed = 0;
+        while (hashed < resume_from) {
+            long want = resume_from - hashed;
+            if (want > (long)chunk) want = (long)chunk;
+            if (esp_partition_read(target, hashed, buf, (size_t)want) != ESP_OK ||
+                psa_hash_update(&sha, buf, (size_t)want) != PSA_SUCCESS) {
+                set_status("Failed: resume prefix unreadable, tap Check to restart");
+                resume_clear();
+                goto done;
+            }
+            hashed += want;
+        }
+        if (esp_ota_resume(target, OTA_WITH_SEQUENTIAL_WRITES,
+                           (size_t)resume_from, &update) != ESP_OK) {
+            set_status("Failed: could not resume OTA slot, tap Check to restart");
+            resume_clear();
+            goto done;
+        }
+        total = resume_from;
+        set_status("Resuming %s at %ld%%...", m->version,
+                   m->size > 0 ? total * 100 / m->size : 0);
+    } else if (esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &update) != ESP_OK) {
         set_status("Failed: could not open OTA slot");
         goto done;
     }
     writing = true;
-    for (;;) {
+    for (; !verify_only;) {
         if (esp_timer_get_time() > deadline) {
-            set_status("Failed: download timed out");
+            resume_save(m, total, target->address);
+            set_status("Paused at %ld%% (timed out). Tap Check to resume.",
+                       m->size > 0 ? total * 100 / m->size : 0);
             ok = -1;
             goto done;
         }
         int n = esp_http_client_read(c, (char *)buf, (int)chunk);
         if (n < 0) {
-            set_status("Failed: connection lost at %ld bytes", total);
+            resume_save(m, total, target->address);
+            set_status("Paused at %ld%% (connection lost). Tap Check to resume.",
+                       m->size > 0 ? total * 100 / m->size : 0);
             ok = -1;
             goto done;
         }
         if (n == 0) break;
-        psa_hash_update(&sha, buf, (size_t)n);
+        if (psa_hash_update(&sha, buf, (size_t)n) != PSA_SUCCESS) {
+            set_status("Failed: hash update");
+            goto done;
+        }
         if (esp_ota_write(update, buf, (size_t)n) != ESP_OK) {
+            resume_save(m, last_saved, target->address);
             set_status("Failed: flash write error");
             goto done;
         }
         total += n;
+        if (total - last_saved >= RESUME_SAVE_EVERY) {
+            last_saved = total;
+            resume_save(m, total, target->address);
+        }
         if (m->size > 0) {
             long pct = total * 100 / m->size;
             if (pct != last_pct) {   /* don't spam log/UI every chunk */
                 last_pct = pct;
-                set_status("Downloading %s: %ld%%", m->version, pct);
+                set_status("Downloading %s: %ld%% (keep screen on)",
+                           m->version, pct);
             }
+        }
+        /* Download must not die by screen-off: poke the idle timer so
+         * auto-sleep never fires mid-download (Wi-Fi full speed is
+         * held by muse_wifi_keep_awake in worker_task). */
+        int64_t now = esp_timer_get_time();
+        if (now - last_poke > 5LL * 1000 * 1000) {
+            last_poke = now;
+            muse_state_poke();
         }
         vTaskDelay(pdMS_TO_TICKS(1));
     }
     if (m->size > 0 && total != m->size) {
-        set_status("Failed: size mismatch (%ld of %ld)", total, m->size);
+        resume_save(m, total, target->address);
+        set_status("Paused at %ld%% (%ld of %ld). Tap Check to resume.",
+                   total * 100 / m->size, total, m->size);
+        ok = -1;
         goto done;
     }
     uint8_t digest[32];
@@ -364,6 +564,7 @@ static int download_and_install(const char *base, const char *token,
     for (int i = 0; i < 32; i++) {
         int hi = hexval(m->sha256[i * 2]), lo = hexval(m->sha256[i * 2 + 1]);
         if (hi < 0 || lo < 0 || digest[i] != (uint8_t)(hi * 16 + lo)) {
+            resume_clear();   /* prefix or stream corrupt: fresh next time */
             set_status("Failed: SHA-256 mismatch, not installed");
             goto done;
         }
@@ -372,6 +573,7 @@ static int download_and_install(const char *base, const char *token,
     esp_err_t err = esp_ota_end(update);   /* image SHA-256 + signature */
     writing = false;
     if (err != ESP_OK) {
+        resume_clear();
         set_status("Failed: image verification (%s)", esp_err_to_name(err));
         goto done;
     }
@@ -379,6 +581,7 @@ static int download_and_install(const char *base, const char *token,
         set_status("Failed: could not set boot slot");
         goto done;
     }
+    resume_clear();
     ok = 1;
     set_status("Installed %s, restarting...", m->version);
 done:
@@ -428,9 +631,9 @@ static int fetch_manifest_retry(const char *base, const char *token, manifest_t 
 
 static bool download_retry(const char *base, const char *token, const manifest_t *m)
 {
-    for (int attempt = 0; attempt < 3; attempt++) {
+    for (int attempt = 0; attempt < 6; attempt++) {
         if (attempt > 0) {
-            set_status("Retrying download %d/2...", attempt);
+            set_status("Resuming download (retry %d/5)...", attempt);
             vTaskDelay(pdMS_TO_TICKS(3000 * attempt));
             if (!wait_network_ready()) {
                 set_status("Failed: network not ready (Wi-Fi/SS). Switch to phone hotspot, tap Check once.");
@@ -451,7 +654,7 @@ static void worker_task(void *arg)
         char base[256], token[160];
         if (!relay_base(base, sizeof(base), token, sizeof(token))) {
             set_status("Failed: relay not configured (set >tts.url= first)");
-            muse_portal_resume();
+            resume_competitors();
             atomic_store(&s_busy, false);
             continue;
         }
@@ -460,7 +663,7 @@ static void worker_task(void *arg)
         if (!wait_network_ready()) {
             set_status("Failed: network not ready (Wi-Fi/SS). Switch to phone hotspot, tap Check once.");
             memset(token, 0, sizeof(token));
-            muse_portal_resume();
+            resume_competitors();
             atomic_store(&s_busy, false);
             continue;
         }
@@ -481,15 +684,9 @@ static void worker_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(100));
             }
         }
-        muse_tts_cancel();
-        muse_portal_suspend();
-        for (int i = 0; i < 90 && muse_portal_busy(); i++) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        if (muse_ss_close_all() > 0) {
-            vTaskDelay(pdMS_TO_TICKS(400));
-        }
+        shed_competitors();
         set_status("Checking for update...");
+        bool awake_held = false;
         manifest_t m = {0};
         int fr = fetch_manifest_retry(base, token, &m);
         if (fr != 0) {
@@ -507,13 +704,15 @@ static void worker_task(void *arg)
         } else if (!atomic_load(&s_install)) {
             set_status("Update available: %s (running %s)", m.version,
                        MUSE_CUSTOM_FW_ID);
-        } else if (download_retry(base, token, &m)) {
+        } else if ((awake_held = true, muse_wifi_keep_awake(true),
+                    muse_state_poke(), download_retry(base, token, &m))) {
             memset(token, 0, sizeof(token));
             vTaskDelay(pdMS_TO_TICKS(1000));   /* let the status show */
             esp_restart();                     /* PENDING_VERIFY health check */
         }
         memset(token, 0, sizeof(token));
-        muse_portal_resume();   /* download shed suspended it */
+        if (awake_held) muse_wifi_keep_awake(false);
+        resume_competitors();   /* shed suspended them */
         atomic_store(&s_busy, false);
     }
 }
@@ -524,17 +723,24 @@ static bool ensure_worker(void)
         return true;
     }
     if (!s_wake) {
-        s_wake = xSemaphoreCreateBinary();
+        s_wake = xSemaphoreCreateBinaryStatic(&s_wake_buf);
     }
     /* The stack MUST be internal RAM, unlike the TTS worker's PSRAM stack:
      * esp_ota_write erases flash sectors, which disables the cache, and on
      * the S3 that makes PSRAM (including a PSRAM stack) inaccessible ->
      * illegal cache access panic on the first chunk. The official OTA task
-     * (main/ota.c) uses a plain internal-RAM xTaskCreate for this reason. */
-    if (!s_wake ||
-        xTaskCreate(worker_task, "muse_ota", WORKER_STACK, NULL, 4,
-                    &s_worker) != pdPASS) {
-        s_worker = NULL;
+     * (main/ota.c) uses a plain internal-RAM xTaskCreate for this reason.
+     * Here the stack/TCB are static (see s_worker_stack): creation can
+     * no longer fail on heap fragmentation, which by V1.0.8 had made
+     * even restart-then-immediately-Check fail -- boot-time occupants
+     * (LVGL, session + SS relay, portal worker, poker overlay) already
+     * leave no contiguous 16 KB internal block. */
+    s_worker = s_wake ? xTaskCreateStatic(worker_task, "muse_ota",
+                                          WORKER_STACK / sizeof(StackType_t),
+                                          NULL, 4, s_worker_stack,
+                                          &s_worker_tcb)
+                      : NULL;
+    if (!s_worker) {
         ESP_LOGE(TAG, "couldn't start OTA worker (internal free %u, largest %u)",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -543,37 +749,25 @@ static bool ensure_worker(void)
     return true;
 }
 
-/* First tap after boot has to create the worker (16 KB internal-RAM
- * stack, the hardest allocation). That used to run in the caller --
- * the LVGL UI task -- including a shed + 400 ms vTaskDelay, so every
- * tap froze the screen and repeated taps while memory was tight
- * wedged the UI (v12 report). Now a throwaway PSRAM-stack starter
- * task does the shedding/creation; muse_ota_start never blocks, and
- * taps while busy are dropped by the s_busy CAS. */
+/* First tap after boot creates the worker. That used to run in the
+ * caller -- the LVGL UI task -- including a shed + 400 ms vTaskDelay,
+ * so every tap froze the screen and repeated taps while memory was
+ * tight wedged the UI (v12 report). Now a throwaway PSRAM-stack
+ * starter task does the shedding/creation; muse_ota_start never
+ * blocks, and taps while busy are dropped by the s_busy CAS. */
 static void starter_task(void *arg)
 {
     (void)arg;
     set_status("Preparing update...");
-    muse_tts_cancel();
-    muse_portal_suspend();
-    for (int i = 0; i < 90 && muse_portal_busy(); i++) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    muse_ss_close_all();
-    vTaskDelay(pdMS_TO_TICKS(400));   /* let relay tasks exit/free */
-    bool ok = false;
-    for (int i = 0; i < 3 && !ok; i++) {
-        ok = ensure_worker();
-        if (!ok) vTaskDelay(pdMS_TO_TICKS(500));
-    }
-    if (ok) {
-        xSemaphoreGive(s_wake);   /* worker resumes portal at episode end */
+    shed_competitors();
+    if (ensure_worker()) {
+        xSemaphoreGive(s_wake);   /* worker resumes competitors at end */
     } else {
-        set_status("Failed: out of memory. Restart, tap Check once, then wait.");
-        muse_portal_resume();
+        set_oom_status();
+        resume_competitors();
         atomic_store(&s_busy, false);
     }
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);   /* WithCaps starter: plain delete leaks */
 }
 
 bool muse_ota_start(bool install)
@@ -582,6 +776,7 @@ bool muse_ota_start(bool install)
     if (!atomic_compare_exchange_strong(&s_busy, &expected, true)) {
         return false;   /* already checking/downloading: drop the tap */
     }
+    muse_crashlog_event(install ? "ota install" : "ota check");
     atomic_store(&s_install, install);
     if (s_worker) {
         xSemaphoreGive(s_wake);
@@ -590,7 +785,7 @@ bool muse_ota_start(bool install)
     if (xTaskCreateWithCaps(starter_task, "muse_ota_start", 4096, NULL, 4,
                             NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         atomic_store(&s_busy, false);
-        set_status("Failed: out of memory");
+        set_oom_status();
         return false;
     }
     return true;

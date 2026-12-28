@@ -328,7 +328,11 @@ static const void *frame_return_address(const panic_info_t *info) {
 // (muse_crashrec.c's, the one the link allows), after the crash record. An
 // abort reaches here through a deliberate fault inside panic_abort, so its
 // address and exception name say nothing; its message does.
+__attribute__((weak)) void muse_crashlog_panic(const void *addr, const char *cause);
 void muse_crashrec_panic_hook(panic_info_t *info) {
+    if (muse_crashlog_panic) {
+        muse_crashlog_panic(info->addr, g_panic_abort ? (g_panic_abort_details[0] ? g_panic_abort_details : "abort") : info->reason); /* V1.0.22: keep assert message, addr alone is panic_abort */
+    }
     if (g_panic_abort) {
         error_report_note_panic(NULL, NULL, "abort", g_panic_abort_details);
     } else {

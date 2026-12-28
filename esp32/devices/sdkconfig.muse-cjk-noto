@@ -21,3 +21,35 @@ CONFIG_MUSE_CJK_FONT_NOTO=y
 
 # Built-in Shadowsocks legacy camellia-*-cfb methods.
 CONFIG_MBEDTLS_CAMELLIA_C=y
+
+# Internal RAM is the scarce resource on this badge (OTA worker stack is
+# statically reserved there; LVGL/session make many small allocations).
+# Default SPIRAM_MALLOC_ALWAYSINTERNAL=1024 sends every <=1 KB malloc to
+# internal RAM and fragments it (free 11K / largest 3K at OTA time,
+# V1.0.12 report). 256 keeps tiny control structs internal and sends the
+# rest to PSRAM; DMA/flash-path allocations use heap_caps explicitly.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256
+
+# V1.0.15 memory-budget refactor: internal RAM free hit 1K/largest 0K on
+# V1.0.14. Two existing switches were off on this board: static buffers
+# (avatar/audio/UI statics) and the LVGL thread stack stayed internal.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+# ESP_LVGL_ADAPTER_LVGL_THREAD_STACK_IN_PSRAM tried in V1.0.15: adapter
+# rejects the LVGL FreeRTOS stack hook layout at configure time. Left off.
+
+# V1.0.37: hardware task watchdog. It was off in this build, so a
+# livelock (voice task waiting forever, feeding its sign of life)
+# never panicked and never recovered; a long PWR press could not cut
+# power either (poll_buttons disarms the PMU key shutdown per press).
+# 45 s, both idle tasks watched, panic on timeout: a core-spinning
+# hang resets with a crash record (muse_crashlog), while the hang
+# monitor in muse_crashlog.c covers blocked-task livelocks the idle
+# check cannot see. Generous vs legit bursts (TLS, MP3 decode, OTA
+# hashing all yield to idle well inside 45 s).
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=45
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y

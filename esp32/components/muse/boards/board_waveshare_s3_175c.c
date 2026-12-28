@@ -38,6 +38,7 @@
 #include "esp_codec_dev_defaults.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_lv_adapter.h"
 #include "muse_lvgl_hold.h"
 #include "freertos/FreeRTOS.h"
@@ -296,11 +297,14 @@ static void send_sleep(void *sleep)
 }
 
 /* Plain SLPIN/SLPOUT over the QSPI command path. The driver's own sleep also
- * enters deep standby, whose wake pulses the reset line shared with touch. */
+ * enters deep standby, whose wake pulses the reset line shared with touch.
+ * No settle delay here (V1.0.8): this runs on the LVGL task, and 120 ms
+ * blocked there froze touch at every wake. The UI sequences the settle
+ * instead -- brightness stays 0, the screen repaints whole, and only
+ * the first frame rendered after ~150 ms is lit (muse_ui.c). */
 static void panel_sleep(bool sleep)
 {
     muse_lcd_bands_run(send_sleep, &sleep);
-    vTaskDelay(pdMS_TO_TICKS(120));   /* settle before the next command */
 }
 
 /*
@@ -414,12 +418,31 @@ static unsigned poll_buttons(void)
 static unsigned poll_buttons(void)
 {
     unsigned pwr = muse_gpio_button_poll(&s_pwr);
-    /* A talk can outlast the PMU's hold-off: held, PWR mustn't power off. */
+    /* A talk can outlast the PMU's hold-off: held, PWR mustn't power off.
+     * V1.0.37: but not forever. Disabling the key shutdown at every
+     * press meant a long PWR press could NEVER cut power while the
+     * input task was alive -- exactly the reported freeze (voice
+     * livelock, input fine): "long-press power doesn't force-restart
+     * either". A talk hold is at most ~15 s of recording; past 20 s
+     * held, re-arm the PMU shutdown (10 s OFFLEVEL / 16 s PWRON,
+     * counting the physical hold) so holding PWR ~30 s total always
+     * cuts power, whatever the firmware is doing. */
+    static int64_t pwr_down_us;
+    static bool pwr_rearmed;
     if (pwr & MUSE_BTN_TALK_PRESS) {
         (void)muse_pmu_set_key_shutdown(false);   /* logs if it can't */
+        pwr_down_us = esp_timer_get_time();
+        pwr_rearmed = false;
     }
     if (pwr & MUSE_BTN_TALK_RELEASE) {
         (void)muse_pmu_set_key_shutdown(true);    /* logs if it can't */
+        pwr_down_us = 0;
+    }
+    if (pwr_down_us && !pwr_rearmed &&
+        esp_timer_get_time() - pwr_down_us > 20LL * 1000000) {
+        pwr_rearmed = true;
+        ESP_LOGW(TAG, "PWR held 20 s: PMU key shutdown re-armed");
+        (void)muse_pmu_set_key_shutdown(true);
     }
     return pwr | muse_gpio_button_poll(&s_boot) << 2;   /* BOOT is aux */
 }

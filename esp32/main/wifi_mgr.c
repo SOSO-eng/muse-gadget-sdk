@@ -34,6 +34,10 @@
 #include "freertos/timers.h"
 
 #include "link_events.h"
+#if CONFIG_MUSE_ENABLED
+#include "muse_crashlog.h"   // V1.0.39 reconnect event ring
+#include "muse_wifi.h"       // muse_wifi_power_reapply()
+#endif
 
 static const char *TAG = "link.wifi";
 
@@ -78,6 +82,12 @@ static int s_retry = 0;
 // gave for a failed attempt (join_failure_t), and whether it is associated.
 static atomic_int s_join_failure = ATOMIC_VAR_INIT(0);
 static atomic_bool s_join_associated = ATOMIC_VAR_INIT(false);
+// V1.0.39: whether this join ever associated (kept across the disconnect
+// that ends a no-IP attempt), and when: DHCP gets its own deadline from
+// association, and a no-IP failure keeps the BSSID cache (the AP was
+// there; only the address never came).
+static atomic_bool s_join_was_associated = ATOMIC_VAR_INIT(false);
+static _Atomic int64_t s_join_assoc_us;
 // Why the last wifi_mgr_connect() failed (wifi_mgr_last_join_failure()).
 static const char *s_last_join_failure = "";
 static int s_reconnect_backoff_ms = 1000;  // grows on consecutive failures
@@ -132,7 +142,14 @@ typedef struct {
     int8_t rssi;
     uint8_t channel;
     uint8_t authmode;   // the AP's, as heard: a join pins only an AP it can take
+    uint32_t seen_s;    // V1.0.39: uptime seconds last heard/joined (TTL below)
 } bssid_cache_entry_t;
+
+// V1.0.39: a cached AP older than this is not pinned blind: the join probes
+// its channel first (fast scan), so a moved/replaced AP costs a scan, not a
+// pinned attempt burning its whole budget on a BSSID that is gone. Ten
+// minutes keeps the 1/5-minute dark wakes on the fast pinned path.
+#define BSSID_CACHE_TTL_S 600
 
 static bssid_cache_entry_t s_bssid_cache[MAX_CACHED_SCANS];
 static int s_bssid_cache_count = 0;
@@ -226,6 +243,26 @@ static void cache_ap_locked(const char *ssid, const uint8_t bssid[6], int8_t rss
     e->rssi = rssi;
     e->channel = channel;
     e->authmode = authmode;
+    e->seen_s = (uint32_t)(esp_timer_get_time() / 1000000);
+}
+
+// V1.0.39: drop only this AP's entry (a failed pinned join used to clear
+// the whole cache, so every other saved network lost its fast path too).
+// Called under s_bssid_lock.
+static void forget_cached_ap_locked(const char *ssid, const uint8_t bssid[6]) {
+    for (int i = 0; i < s_bssid_cache_count; i++) {
+        if (strcmp(s_bssid_cache[i].ssid, ssid) == 0
+            && memcmp(s_bssid_cache[i].bssid, bssid, 6) == 0) {
+            memmove(&s_bssid_cache[i], &s_bssid_cache[i + 1],
+                    (size_t)(s_bssid_cache_count - i - 1) * sizeof(s_bssid_cache[0]));
+            s_bssid_cache_count--;
+            return;
+        }
+    }
+}
+
+static bool cached_ap_fresh(const bssid_cache_entry_t *e) {
+    return (uint32_t)(esp_timer_get_time() / 1000000) - e->seen_s <= BSSID_CACHE_TTL_S;
 }
 // Guards s_bssid_cache: a scan and a connect (both holding s_scan_mutex)
 // update and read it, and so do the event loop's GOT_IP (cache_connected_ap,
@@ -308,7 +345,10 @@ bool wifi_mgr_has_cached_ap(const char *ssid, wifi_known_auth_t auth, int min_rs
     if (!ssid || !ssid[0]) return false;
     portENTER_CRITICAL(&s_bssid_lock);
     int k = cached_ap_locked(ssid, auth);
-    bool found = k >= 0 && s_bssid_cache[k].rssi >= min_rssi;
+    // V1.0.39: stale entries don't take the pinned shortcut; the caller's
+    // probe/scan stages run first and refresh the cache.
+    bool found = k >= 0 && s_bssid_cache[k].rssi >= min_rssi
+                 && cached_ap_fresh(&s_bssid_cache[k]);
     portEXIT_CRITICAL(&s_bssid_lock);
     return found;
 }
@@ -542,6 +582,11 @@ static void event_handler(void *arg, esp_event_base_t base,
         // Don't auto-connect — wait for explicit wifi_mgr_connect() call.
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         note_associated((const wifi_event_sta_connected_t *)data);
+        atomic_store(&s_join_was_associated, true);
+        atomic_store(&s_join_assoc_us, esp_timer_get_time());
+#if CONFIG_MUSE_ENABLED
+        if (s_connecting) muse_crashlog_event("wifi assoc");
+#endif
         if (s_connecting) {
             // Joined: the network is there and took the password, whatever an
             // earlier attempt's reason said.
@@ -555,6 +600,18 @@ static void event_handler(void *arg, esp_event_base_t base,
                  ev ? ev->reason : 0, ev ? ev->rssi : 0);
 
         if (s_has_ip) {
+            /* V1.0.42: a real link drop (had an IP) goes in the event
+             * ring with its reason; join-attempt disconnects do not.
+             * 2026-12-26 the user saw the hotspot drop mid-wait but
+             * the uploaded log had no wifi-down event to time it. */
+#if CONFIG_MUSE_ENABLED
+            {
+                char down_ev[40];
+                snprintf(down_ev, sizeof(down_ev), "wifi down r%u",
+                         ev ? ev->reason : 0u);
+                muse_crashlog_event(down_ev);
+            }
+#endif
             s_has_ip = false;
             note_link_down();
             s_ip_lost_us = esp_timer_get_time();
@@ -598,6 +655,12 @@ static void event_handler(void *arg, esp_event_base_t base,
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "got IP " IPSTR, IP2STR(&ev->ip_info.ip));
+#if CONFIG_MUSE_ENABLED
+        muse_crashlog_event("wifi got ip");
+        // V1.0.39: the join forced WIFI_PS_NONE; restore the level Muse
+        // asked for (doze/rest/full) now the address is in.
+        muse_wifi_power_reapply();
+#endif
         cache_connected_ap();
         atomic_store(&s_got_ip_us, esp_timer_get_time());
         if (!s_has_ip) {
@@ -745,9 +808,10 @@ bool wifi_mgr_connect(const char *ssid, const char *password, wifi_known_auth_t 
     wc.sta.pmf_cfg.required = auth == WIFI_KNOWN_AUTH_SAE;
 #if CONFIG_MUSE_ENABLED
     // Beacons between wakes in max modem sleep (Muse asleep on battery):
-    // about 1 s at the usual 102.4 ms interval, a third of the wakes of the
-    // default 3. Min modem sleep (awake between turns) wakes every DTIM.
-    wc.sta.listen_interval = 10;
+    // about 0.5 s at the usual 102.4 ms interval (V1.0.39: was 10, ~1 s,
+    // which also slowed association/DHCP when a join started from rest).
+    // Min modem sleep (awake between turns) wakes every DTIM.
+    wc.sta.listen_interval = 5;
 #endif
 
     // If we have a cached BSSID for this SSID from a recent scan, target it
@@ -757,14 +821,27 @@ bool wifi_mgr_connect(const char *ssid, const char *password, wifi_known_auth_t 
     // after the AP changed channels).
     bool have_bssid = false;
     int cached_rssi = 0;
+    uint8_t pinned_bssid[6] = {0};
+    uint8_t stale_channel = 0;
     portENTER_CRITICAL(&s_bssid_lock);
     int cached = cached_ap_locked(ssid, auth);
-    if (cached >= 0) {
+#if CONFIG_MUSE_ENABLED
+    bool cache_fresh = cached >= 0 && cached_ap_fresh(&s_bssid_cache[cached]);
+#else
+    bool cache_fresh = cached >= 0;   // no RSSI-floor widening to probe with
+#endif
+    if (cache_fresh) {
         memcpy(wc.sta.bssid, s_bssid_cache[cached].bssid, 6);
+        memcpy(pinned_bssid, s_bssid_cache[cached].bssid, 6);
         wc.sta.bssid_set = true;
         wc.sta.channel = s_bssid_cache[cached].channel;
         cached_rssi = s_bssid_cache[cached].rssi;
         have_bssid = true;
+    } else if (cached >= 0) {
+        // V1.0.39: stale cache: probe its channel (fast scan) instead of
+        // pinning a BSSID that may be gone; drop_rssi_floor() widens to
+        // every channel if nothing strong answers there.
+        stale_channel = s_bssid_cache[cached].channel;
     }
     portEXIT_CRITICAL(&s_bssid_lock);
     if (have_bssid) {
@@ -772,12 +849,16 @@ bool wifi_mgr_connect(const char *ssid, const char *password, wifi_known_auth_t 
                  wc.sta.bssid[0], wc.sta.bssid[1], wc.sta.bssid[2],
                  wc.sta.bssid[3], wc.sta.bssid[4], wc.sta.bssid[5],
                  wc.sta.channel, cached_rssi);
+    } else if (stale_channel) {
+        ESP_LOGI(TAG, "cached AP for %s is stale; probing ch%u first", ssid, stale_channel);
     }
 
-    bool have_channel_hint = !have_bssid && s_channel_hint.channel != 0
-                             && strcmp(s_channel_hint.ssid, ssid) == 0;
+    bool have_channel_hint = !have_bssid
+                             && (stale_channel != 0
+                                 || (s_channel_hint.channel != 0
+                                     && strcmp(s_channel_hint.ssid, ssid) == 0));
     if (have_channel_hint) {
-        wc.sta.channel = s_channel_hint.channel;
+        wc.sta.channel = stale_channel ? stale_channel : s_channel_hint.channel;
 #if CONFIG_MUSE_ENABLED
         wc.sta.threshold.rssi = FAST_SCAN_MIN_RSSI;
 #endif
@@ -808,6 +889,15 @@ bool wifi_mgr_connect(const char *ssid, const char *password, wifi_known_auth_t 
     s_retry = 0;
     atomic_store(&s_join_failure, (int)JOIN_FAILURE_UNKNOWN);
     atomic_store(&s_join_associated, false);
+    atomic_store(&s_join_was_associated, false);
+    atomic_store(&s_join_assoc_us, 0);
+#if CONFIG_MUSE_ENABLED
+    // V1.0.39: a join never runs in modem sleep. Waking from rest could
+    // leave MAX_MODEM (listen_interval beacons) in force through
+    // association and DHCP; GOT_IP (or failure, below) restores the
+    // level Muse asked for.
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#endif
     s_connecting = true;
     portENTER_CRITICAL(&s_join_lock);
     strlcpy(s_join_ssid, ssid, sizeof(s_join_ssid));
@@ -837,12 +927,30 @@ bool wifi_mgr_connect(const char *ssid, const char *password, wifi_known_auth_t 
         goto done;
     }
 
-    TickType_t elapsed = xTaskGetTickCount() - started;
-    TickType_t remaining = elapsed < timeout_ticks
-                           ? timeout_ticks - elapsed : 0;
-    EventBits_t bits = xEventGroupWaitBits(
-        s_events, BIT_GOT_IP | BIT_FAIL | BIT_CANCEL,
-        pdFALSE, pdFALSE, remaining);
+    // V1.0.39: association and DHCP get separate deadlines. timeout_ms
+    // bounds finding/associating; once associated, DHCP has up to 8 s
+    // from association even if that outlasts timeout_ms (a 4 s pinned
+    // attempt used to be cut mid-DHCP and counted as a dead AP). The
+    // extension is bounded: never past association + 8 s.
+    int64_t left_ticks = (int64_t)timeout_ticks
+                         - (int64_t)(xTaskGetTickCount() - started);
+    int64_t deadline_us = esp_timer_get_time()
+                          + (left_ticks > 0 ? left_ticks * 1000000 / configTICK_RATE_HZ : 0);
+    EventBits_t bits = 0;
+    for (;;) {
+        int64_t now = esp_timer_get_time();
+        int64_t assoc_us = atomic_load(&s_join_assoc_us);
+        if (assoc_us && atomic_load(&s_join_associated)) {
+            int64_t dhcp_by = assoc_us + 8LL * 1000 * 1000;
+            if (dhcp_by > deadline_us) deadline_us = dhcp_by;
+        }
+        int64_t left_ms = (deadline_us - now) / 1000;
+        if (left_ms <= 0) break;
+        TickType_t slice = pdMS_TO_TICKS(left_ms < 250 ? (int)left_ms : 250);
+        bits = xEventGroupWaitBits(s_events, BIT_GOT_IP | BIT_FAIL | BIT_CANCEL,
+                                   pdFALSE, pdFALSE, slice);
+        if (bits & (BIT_GOT_IP | BIT_FAIL | BIT_CANCEL)) break;
+    }
     connected = (bits & BIT_GOT_IP) != 0;
     waited_out = (bits & (BIT_GOT_IP | BIT_FAIL)) == 0;
     if (!connected && (bits & BIT_CANCEL)) {
@@ -853,15 +961,20 @@ bool wifi_mgr_connect(const char *ssid, const char *password, wifi_known_auth_t 
         cancelled = true;
     }
     // A cancelled attempt says nothing about the cached BSSID: keep it.
-    if (!connected && have_bssid && !cancelled) {
-        // Cached BSSID didn't work — invalidate so next attempt does a full
-        // scan (AP may have changed channel or gone away).
+    // V1.0.39: neither does an associated-but-no-IP attempt (the AP was
+    // there; DHCP failed) -- keep it too. Otherwise drop only this
+    // entry, not the whole cache.
+    if (!connected && have_bssid && !cancelled
+        && !atomic_load(&s_join_was_associated)) {
         portENTER_CRITICAL(&s_bssid_lock);
-        s_bssid_cache_count = 0;
+        forget_cached_ap_locked(ssid, pinned_bssid);
         portEXIT_CRITICAL(&s_bssid_lock);
     }
 
 done:
+#if CONFIG_MUSE_ENABLED
+    if (!connected) muse_wifi_power_reapply();   // undo the join's PS_NONE
+#endif
     s_connecting = false;          // initial-attempt window is over
     s_last_join_failure = connected || cancelled ? "" : join_failure_name(waited_out);
     if (!connected && *s_last_join_failure) {

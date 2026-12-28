@@ -43,6 +43,10 @@ void muse_clock_get(int64_t *unix_ms, int16_t *offset_min, uint8_t *flags);
 bool muse_clock_local(struct tm *out);
 /* A 24-hour clock (mg_clock_flag_24_hour). */
 bool muse_clock_24h(void);
+/* V1.0.19: Wi-Fi builds have no phone to set the clock, so start SNTP
+ * once (direct UDP; the SS relay is TCP-only and never carries it).
+ * The sync callback marks the clock set; a phone set still wins. */
+void muse_clock_sntp_start(void);
 
 #ifdef __cplusplus
 }

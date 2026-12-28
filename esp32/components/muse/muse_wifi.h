@@ -69,6 +69,9 @@ typedef enum {
     MUSE_WIFI_REST,   /* over several beacons, and Link's session polls less: up to a second */
 } muse_wifi_power_t;
 void muse_wifi_power(muse_wifi_power_t level);
+/* V1.0.39: re-apply the current level's modem-sleep setting (a Wi-Fi join
+ * forces WIFI_PS_NONE while it runs; GOT_IP/failure restores through here). */
+void muse_wifi_power_reapply(void);
 /* Holds Wi-Fi out of modem sleep whatever the level (a video stream: the
  * access point would otherwise hold each packet for the next beacon, up to
  * 100 ms). Calls nest; false releases one. */

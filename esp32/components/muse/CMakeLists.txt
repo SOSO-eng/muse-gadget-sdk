@@ -38,6 +38,8 @@ if(CONFIG_MUSE_ENABLED)
         "muse_mic_ring.c"
         "muse_turn_dot.c"
         "muse_clock.c"
+        "muse_crashlog.c"
+        "muse_usage.c"
         "muse_audio.c"
         "muse_spk_dsp.c"        # the speech chain (muse_board_t.speaker_speech_chain)
         "muse_audio_dma.c"
@@ -102,7 +104,8 @@ if(CONFIG_MUSE_ENABLED)
             list(APPEND srcs "muse_icons.c")
         endif()
         list(APPEND srcs "muse_home.c" "muse_type.c" "muse_touch.c"
-                         "muse_options_ui.c" "muse_menu.c" "muse_settings_ui.c" "muse_keypad.c")
+                         "muse_options_ui.c" "muse_menu.c" "muse_settings_ui.c" "muse_keypad.c"
+                         "muse_pages.c" "muse_poker.c")
         if(CONFIG_MUSE_GADGET_BLE_AUDIO)
             list(APPEND srcs "muse_passcode_ui.c")
         endif()
@@ -390,7 +393,7 @@ endif()
 
 set(muse_priv_requires
     muse_restart secure_random
-    esp_timer esp_driver_usb_serial_jtag esp_psram nvs_flash esp_pm esp_event esp_netif
+    esp_timer esp_driver_usb_serial_jtag esp_psram nvs_flash esp_pm esp_event esp_netif lwip
     bt esp-tls mbedtls esp_app_format esp_http_client network_proxy
     noise_core noise_device_key_auth minimp3 muse_vstream tinyh264 libvpx_vp8 muse_mirror muse_gadget_ble capabilities_registry
     esp_lcd esp_adc esp_driver_i2s esp_driver_ledc esp_driver_spi esp_driver_uart esp_wifi

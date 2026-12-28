@@ -48,6 +48,7 @@ int muse_ss_close_idle(int idle_ms);
  * shed nothing and the download gate kept failing). Owners reconnect
  * on their own; the download dials a fresh connection. */
 int muse_ss_close_all(void);
+int muse_ss_conn_count(void);   /* live relay connections (OTA shed drain) */
 
 /* Relay listener bound and accepting (false until first start completes). */
 bool muse_ss_relay_ready(void);

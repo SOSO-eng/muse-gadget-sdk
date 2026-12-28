@@ -2,8 +2,16 @@
  * Built-in Shadowsocks client: see muse_ss.h. Added for the 1.75C badge
  * build; inert until configured on the wired console and switched on.
  *
- * Memory placement: task stacks and the connection struct (subkeys) live in
- * internal RAM; the 16 KB chunk buffers live in PSRAM. That is safe during
+ * Memory placement: task stacks and chunk buffers live in PSRAM; only the
+ * small connection struct (subkeys) stays in internal RAM. V1.0.10 reserved
+ * the OTA worker's 16 KB stack statically in internal RAM, and with the
+ * listener (4 KB) + per-connection (5120 B) + test (6144 B) stacks also
+ * internal, task creation started failing outright ("Could not start test",
+ * dropped relay dials, badge offline) even though total free looked ample:
+ * fragmentation. PSRAM stacks are safe here: the relay never writes flash,
+ * and during OTA flash writes esp_ota_write halts the other core while the
+ * cache is disabled, so a relay task frozen mid-PSRAM-access resumes after.
+ * (Original wording kept below.) That is safe during
  * OTA flash writes: esp_ota_write halts the other core while the cache is
  * disabled, so a relay task frozen mid-PSRAM-access resumes afterwards.
  * The v6 crash was the OTA worker's own stack in PSRAM while it wrote
@@ -11,6 +19,7 @@
  */
 
 #include "muse_ss.h"
+#include "muse_crashlog.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -45,6 +54,10 @@ static const char *TAG = "muse_ss";
 #define TX_PLAIN_MAX 4096
 #define CONNECT_TIMEOUT_MS 10000
 #define IDLE_TIMEOUT_MS (600 * 1000)
+/* V1.0.40: hard cap on a half-closed connection (one side EOF, the
+ * other silent). Enforced on every pump step, select timeouts
+ * included -- see conn_step. */
+#define HALF_CLOSE_CAP_MS 30000
 
 typedef struct {
     char server[SERVER_MAX + 1];
@@ -445,10 +458,11 @@ typedef struct {
     size_t rx_plain_len, rx_plain_off;
     bool client_eof, server_eof;
     int64_t last_activity_ms;
+    int64_t eof_since_ms;   /* first EOF either side; hard cap below */
 } conn_t;
 
 /* Live-connection registry so OTA can shed idle relay connections (each
- * holds a 5120-byte internal-RAM task stack) before downloading. */
+ * holds a relay slot) before downloading. */
 static conn_t *s_conn_list[MAX_CONNS];
 static portMUX_TYPE s_conn_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -471,7 +485,7 @@ static void conn_unregister(conn_t *c)
 }
 
 /* Shutdown relay connections idle for at least idle_ms; their tasks exit
- * and free their internal-RAM stacks. Owners (session/TTS) reconnect on
+ * and free their relay slots. Owners (session/TTS) reconnect on
  * their own. Returns how many were shut down. */
 static int close_conns(int idle_ms, bool all)
 {
@@ -514,6 +528,11 @@ int muse_ss_close_all(void)
     return close_conns(0, true);
 }
 
+int muse_ss_conn_count(void)
+{
+    return atomic_load(&s_conns);
+}
+
 static void conn_free(conn_t *c)
 {
     conn_unregister(c);   /* before close(): no fd-reuse race with close_idle */
@@ -526,7 +545,7 @@ static void conn_free(conn_t *c)
     ss_legacy_free(&s_crypto, &c->ltx);
     ss_legacy_free(&s_crypto, &c->lrx);
     memset(c, 0, sizeof(*c));
-    free(c);
+    heap_caps_free(c);
     atomic_fetch_sub(&s_conns, 1);
 }
 
@@ -637,22 +656,47 @@ static bool conn_step(conn_t *c)
     int r = select(maxfd + 1, &rd, &wr, NULL, &tv);
     if (r < 0) return errno == EINTR;
     int64_t now = esp_timer_get_time() / 1000;
+    /* V1.0.15: write-ready with no progress used to refresh activity
+     * forever, holding a relay slot indefinitely after client EOF.
+     * Half-closed connections get a 30 s hard cap. V1.0.40: check it
+     * BEFORE the select-timeout idle return -- a silent peer means
+     * select keeps timing out (r == 0), so the cap below it was
+     * unreachable and the zombie slot survived to the 600 s idle
+     * timeout, starving new dials (only MAX_CONNS slots). */
+    if ((c->client_eof || c->server_eof) && c->eof_since_ms &&
+        now - c->eof_since_ms > HALF_CLOSE_CAP_MS) {
+        return false;
+    }
     if (r == 0) return now - c->last_activity_ms < IDLE_TIMEOUT_MS;
-    c->last_activity_ms = now;
-
+    /* V1.0.37: activity means bytes moved, not mere readiness. The
+     * blanket refresh here let a half-dead connection (write-ready
+     * forever, or spurious EAGAIN reads) hold one of the 4 relay
+     * slots indefinitely, starving the voice session's dial. */
     if (FD_ISSET(c->client, &rd)) {
         ssize_t n = recv(c->client, c->tx_plain, TX_PLAIN_MAX, 0);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
             /* spurious */
         } else if (n <= 0) {
             c->client_eof = true;
+            if (!c->eof_since_ms) c->eof_since_ms = now;
             if (c->server_eof) return false;
+            /* V1.0.40: propagate the FIN. Without it the SS server
+             * (and target) see a live connection and may never close
+             * their side, so this slot lingered as a half-closed
+             * zombie. Deferred until tx_cipher drains if a chunk is
+             * still queued (shutdown would strand it); the drain
+             * path below does it then. The reverse direction stays
+             * open so an in-flight reply still arrives. */
+            if (c->tx_cipher_off >= c->tx_cipher_len)
+                shutdown(c->server, SHUT_WR);
         } else if (ss_method_is_aead(c->method)) {
+            c->last_activity_ms = now;
             c->tx_cipher_len = ss_chunk_encrypt(&s_crypto, &c->tx,
                                                 c->tx_plain, n, c->tx_cipher);
             c->tx_cipher_off = 0;
             if (!c->tx_cipher_len) return false;
         } else {
+            c->last_activity_ms = now;
             if (!ss_legacy_xor(&s_crypto, &c->ltx, c->tx_plain, n, c->tx_cipher))
                 return false;
             c->tx_cipher_len = n;
@@ -667,7 +711,12 @@ static bool conn_step(conn_t *c)
         } else if (n <= 0) {
             return false;
         } else {
+            c->last_activity_ms = now;
             c->tx_cipher_off += n;
+            /* V1.0.40: queued chunk drained after client EOF: now
+             * propagate the FIN (see the client-EOF path). */
+            if (c->client_eof && c->tx_cipher_off >= c->tx_cipher_len)
+                shutdown(c->server, SHUT_WR);
         }
     }
     if (FD_ISSET(c->server, &rd) && !ss_method_is_aead(c->method) && c->rx_ready) {
@@ -677,8 +726,16 @@ static bool conn_step(conn_t *c)
             /* spurious */
         } else if (n <= 0) {
             c->server_eof = true;
+            /* V1.0.40: was never stamped, so the half-close cap
+             * could not fire for a server-side EOF with an undrained
+             * rx_plain (client not reading): 600 s zombie. Drained
+             * case returns below; undrained is capped at 30 s. No
+             * shutdown(client, SHUT_WR) here: it would strand the
+             * queued rx_plain bytes. */
+            if (!c->eof_since_ms) c->eof_since_ms = now;
             if (c->rx_plain_off >= c->rx_plain_len) return false;
         } else {
+            c->last_activity_ms = now;
             if (!ss_legacy_xor(&s_crypto, &c->lrx, c->rx_cipher, n, c->rx_plain))
                 return false;
             c->rx_plain_len = n;
@@ -691,8 +748,10 @@ static bool conn_step(conn_t *c)
             /* spurious */
         } else if (n <= 0) {
             c->server_eof = true;
+            if (!c->eof_since_ms) c->eof_since_ms = now;   /* V1.0.40: see legacy path */
             if (c->rx_plain_off >= c->rx_plain_len) return false;
         } else {
+            c->last_activity_ms = now;
             c->rx_have += n;
             if (c->rx_have == c->rx_want) {
                 c->rx_have = 0;
@@ -736,6 +795,7 @@ static bool conn_step(conn_t *c)
         } else if (n <= 0) {
             return false;
         } else {
+            c->last_activity_ms = now;
             c->rx_plain_off += n;
             if (c->rx_plain_off >= c->rx_plain_len && c->server_eof) return false;
         }
@@ -761,7 +821,7 @@ static void conn_task(void *arg)
         }
     }
     conn_free(c);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);   /* WithCaps task: plain delete leaks stack+TCB */
 }
 
 static void listener_task(void *arg)
@@ -780,7 +840,7 @@ static void listener_task(void *arg)
         ESP_LOGE(TAG, "relay listener failed");
         atomic_store(&s_listener_started, false);
         if (listener >= 0) close(listener);
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
     atomic_store(&s_listener_ready, true);
@@ -792,10 +852,22 @@ static void listener_task(void *arg)
             continue;
         }
         if (atomic_load(&s_conns) >= MAX_CONNS) {
+            /* V1.0.39: was a silent close; the dialler just saw the far
+             * end unreachable. Log it (throttled: a redial loop must not
+             * flood the event ring). */
+            static atomic_llong last_full_log_us;
+            int64_t now = esp_timer_get_time();
+            if (now - atomic_load(&last_full_log_us) > 30LL * 1000 * 1000) {
+                atomic_store(&last_full_log_us, now);
+                ESP_LOGW(TAG, "relay slots full (%d); dial rejected", MAX_CONNS);
+                muse_crashlog_event("ss slots full");
+            }
             close(client);
             continue;
         }
-        conn_t *c = calloc(1, sizeof(*c));
+        /* PSRAM: conn_t churn (every Check sheds + session redials) was
+         * fragmenting internal RAM a few hundred bytes per episode. */
+        conn_t *c = heap_caps_calloc(1, sizeof(*c), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!c) {
             close(client);
             continue;
@@ -812,11 +884,11 @@ static void listener_task(void *arg)
         atomic_fetch_add(&s_conns, 1);
         conn_register(c);
         if (!c->tx_plain || !c->tx_cipher || !c->rx_cipher || !c->rx_plain
-            || xTaskCreatePinnedToCore(conn_task, "muse_ss_conn", 5120, c, 5,
-                                       NULL, tskNO_AFFINITY) != pdPASS) {
-            /* Dropped dial: usually the 5120-byte internal stack could
-             * not be allocated (fragmentation). Log the numbers; to the
-             * caller this looks like the far end being unreachable. */
+            || xTaskCreatePinnedToCoreWithCaps(conn_task, "muse_ss_conn", 5120, c, 5,
+                                       NULL, tskNO_AFFINITY,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            /* Dropped dial: log the numbers; to the caller this looks
+             * like the far end being unreachable. */
             ESP_LOGW(TAG, "relay conn dropped (internal free %u largest %u)",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -829,8 +901,9 @@ static void relay_ensure_listener(void)
 {
     bool expected = false;
     if (!atomic_compare_exchange_strong(&s_listener_started, &expected, true)) return;
-    if (xTaskCreatePinnedToCore(listener_task, "muse_ss_listen", 4096, NULL, 5,
-                                NULL, tskNO_AFFINITY) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(listener_task, "muse_ss_listen", 4096, NULL, 5,
+                                NULL, tskNO_AFFINITY,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         atomic_store(&s_listener_started, false);
         ESP_LOGE(TAG, "relay listener task failed");
     }
@@ -920,8 +993,8 @@ static bool ss_test(const char *target)
     return true;
 }
 
-/* Settings test: same end-to-end check, off the UI task. Internal-RAM
- * stack (network only, but keep the v6 PSRAM lesson uniform). */
+/* Settings test: same end-to-end check, off the UI task. PSRAM stack:
+ * network only, never writes flash (see header memory note). */
 static atomic_int s_test_state = MUSE_SS_TEST_IDLE;
 static char s_test_message[160] = "";
 
@@ -934,11 +1007,12 @@ static void ss_test_task(void *arg)
     strlcpy(s_test_message, message, sizeof(s_test_message));
     portEXIT_CRITICAL(&s_cfg_mux);
     atomic_store(&s_test_state, ok ? MUSE_SS_TEST_OK : MUSE_SS_TEST_FAIL);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 bool muse_ss_test_start(void)
 {
+    muse_crashlog_event("ss test");
     int expected = MUSE_SS_TEST_IDLE;
     /* Allow retest after a finished run. */
     if (!atomic_compare_exchange_strong(&s_test_state, &expected, MUSE_SS_TEST_RUNNING)) {
@@ -953,8 +1027,9 @@ bool muse_ss_test_start(void)
     portENTER_CRITICAL(&s_cfg_mux);
     strlcpy(s_test_message, "Testing connection...", sizeof(s_test_message));
     portEXIT_CRITICAL(&s_cfg_mux);
-    if (xTaskCreatePinnedToCore(ss_test_task, "muse_ss_test", 6144, NULL, 5,
-                                NULL, tskNO_AFFINITY) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(ss_test_task, "muse_ss_test", 6144, NULL, 5,
+                                NULL, tskNO_AFFINITY,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         portENTER_CRITICAL(&s_cfg_mux);
         strlcpy(s_test_message, "Could not start test", sizeof(s_test_message));
         portEXIT_CRITICAL(&s_cfg_mux);

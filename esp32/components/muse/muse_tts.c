@@ -49,7 +49,10 @@ static const char *TAG = "muse_tts";
 #define MP3_STREAM_BYTES (64 * 1024)
 #define WORKER_STACK (16 * 1024)
 #define FETCH_DEADLINE_US (150LL * 1000 * 1000)
-#define READ_TIMEOUT_MS 10000   /* first byte and every gap after it */
+/* First byte and every gap after it. The relay synthesizes sentence by
+ * sentence upstream, and a slow SS tunnel has shown 15-20 s first-byte
+ * delays; 10 s silently dropped speech on a healthy service. */
+#define READ_TIMEOUT_MS 25000
 
 typedef struct {
     char url[URL_MAX + 1];
@@ -66,10 +69,12 @@ enum { ST_IDLE, ST_RUNNING, ST_DONE, ST_FAILED };
 static atomic_int s_state = ST_IDLE;
 static atomic_bool s_cancel = false;
 static atomic_bool s_test = false;      /* worker discards + reports */
+static atomic_int s_error = MUSE_TTS_ERR_NONE;
 static StreamBufferHandle_t s_mp3;
 static SemaphoreHandle_t s_wake;
 static char *s_job_text;                /* PSRAM, TEXT_MAX */
 static TaskHandle_t s_worker;
+static atomic_bool s_worker_claimed = false;   /* V1.0.15 lazy-create guard */
 
 /* ---- config (NVS) ---- */
 
@@ -311,10 +316,12 @@ static bool fetch_mp3(const cfg_t *cfg, const char *text, bool test)
     bool use_tls = !strncmp(cfg->url, "https://", 8);
     network_proxy_config_t proxy;
     network_proxy_get_active(&proxy);
+    atomic_store(&s_error, MUSE_TTS_ERR_NONE);
     bool use_proxy = proxy.type != NETWORK_PROXY_OFF;
     network_proxy_wipe(&proxy, sizeof(proxy));
     esp_transport_handle_t transport = use_proxy ? network_proxy_http_transport(use_tls) : NULL;
     if (use_proxy && !transport) {
+        atomic_store(&s_error, MUSE_TTS_ERR_CONNECT);
         cJSON_free(json);
         return false;
     }
@@ -333,6 +340,7 @@ static bool fetch_mp3(const cfg_t *cfg, const char *text, bool test)
     if (transport) {
         esp_transport_destroy(transport);
         cJSON_free(json);
+        atomic_store(&s_error, MUSE_TTS_ERR_CONNECT);
         ESP_LOGE(TAG, "proxy requires CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT=y");
         return false;
     }
@@ -351,16 +359,23 @@ static bool fetch_mp3(const cfg_t *cfg, const char *text, bool test)
             memset(auth, 0, sizeof(auth));
         }
         int64_t deadline = esp_timer_get_time() + FETCH_DEADLINE_US;
-        if (esp_http_client_open(c, (int)strlen(json)) == ESP_OK &&
-            esp_http_client_write(c, json, (int)strlen(json)) == (int)strlen(json) &&
-            esp_http_client_fetch_headers(c) >= 0) {
+        if (esp_http_client_open(c, (int)strlen(json)) != ESP_OK ||
+            esp_http_client_write(c, json, (int)strlen(json)) != (int)strlen(json) ||
+            esp_http_client_fetch_headers(c) < 0) {
+            /* Connect/TLS/proxy failure, or headers never arrived within
+             * READ_TIMEOUT_MS: the relay could not be reached in time. */
+            atomic_store(&s_error, MUSE_TTS_ERR_CONNECT);
+        } else {
             status = esp_http_client_get_status_code(c);
-            if (status == 200) {
+            if (status != 200) {
+                atomic_store(&s_error, MUSE_TTS_ERR_REJECTED);
+            } else {
                 uint8_t *buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                 ok = buf != NULL;
                 while (ok && !atomic_load(&s_cancel) && esp_timer_get_time() < deadline) {
                     int n = esp_http_client_read(c, (char *)buf, 4096);
                     if (n < 0) {
+                        atomic_store(&s_error, MUSE_TTS_ERR_TIMEOUT);
                         ok = false;
                     } else if (n == 0) {
                         break;          /* end of stream */
@@ -370,7 +385,14 @@ static bool fetch_mp3(const cfg_t *cfg, const char *text, bool test)
                             /* flow control: the session drains as it plays;
                              * a full buffer just waits (cancel breaks out) */
                             size_t sent = 0;
-                            while (sent < (size_t)n && !atomic_load(&s_cancel)) {
+                            /* V1.0.37: the fetch deadline applies here
+                             * too. Before, a session that stopped
+                             * draining (turn ended without cancel)
+                             * left the worker busy forever, and every
+                             * later reply waited out the 35 s busy
+                             * path. */
+                            while (sent < (size_t)n && !atomic_load(&s_cancel) &&
+                                   esp_timer_get_time() < deadline) {
                                 sent += xStreamBufferSend(s_mp3, buf + sent,
                                                           (size_t)n - sent,
                                                           pdMS_TO_TICKS(200));
@@ -380,6 +402,12 @@ static bool fetch_mp3(const cfg_t *cfg, const char *text, bool test)
                     }
                 }
                 free(buf);
+                if (!ok && atomic_load(&s_error) == MUSE_TTS_ERR_NONE &&
+                    !atomic_load(&s_cancel)) {
+                    atomic_store(&s_error, esp_timer_get_time() >= deadline
+                                               ? MUSE_TTS_ERR_TIMEOUT
+                                               : MUSE_TTS_ERR_OTHER);
+                }
             }
         }
         esp_http_client_cleanup(c);
@@ -389,6 +417,9 @@ static bool fetch_mp3(const cfg_t *cfg, const char *text, bool test)
     if (atomic_load(&s_cancel)) {
         ESP_LOGI(TAG, "fetch cancelled after %u bytes", (unsigned)total);
         return false;
+    }
+    if (ok && total == 0) {
+        atomic_store(&s_error, MUSE_TTS_ERR_TIMEOUT);
     }
     ESP_LOGI(TAG, "fetch %s: status %d, %u MP3 bytes", ok ? "done" : "failed",
              status, (unsigned)total);
@@ -418,6 +449,10 @@ static bool ensure_worker(void)
     if (s_worker) {
         return true;
     }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_worker_claimed, &expected, true)) {
+        return s_worker != NULL;   /* another thread is creating it */
+    }
     if (!s_mp3) {
         s_mp3 = xStreamBufferCreateWithCaps(MP3_STREAM_BYTES, 1,
                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -430,12 +465,14 @@ static bool ensure_worker(void)
     }
     if (!s_mp3 || !s_wake || !s_job_text) {
         ESP_LOGE(TAG, "no memory for TTS worker");
+        atomic_store(&s_worker_claimed, false);
         return false;
     }
     if (xTaskCreateWithCaps(worker_task, "muse_tts", WORKER_STACK, NULL, 4,
                             &s_worker, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_worker = NULL;
         ESP_LOGE(TAG, "couldn't start TTS worker");
+        atomic_store(&s_worker_claimed, false);
         return false;
     }
     return true;
@@ -484,6 +521,28 @@ size_t muse_tts_poll(uint8_t *buf, size_t cap, int *state)
 void muse_tts_cancel(void)
 {
     atomic_store(&s_cancel, true);
+}
+
+bool muse_tts_busy(void)
+{
+    return atomic_load(&s_state) == ST_RUNNING;
+}
+
+bool muse_tts_wait_idle(int timeout_ms)
+{
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    while (atomic_load(&s_state) == ST_RUNNING) {
+        if (esp_timer_get_time() >= deadline) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return true;
+}
+
+muse_tts_err_t muse_tts_last_error(void)
+{
+    return (muse_tts_err_t)atomic_load(&s_error);
 }
 
 /* ---- console ---- */

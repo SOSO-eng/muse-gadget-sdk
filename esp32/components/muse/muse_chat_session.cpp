@@ -79,6 +79,8 @@ extern "C" {
 #include "cJSON.h"
 #include "minimp3.h"
 #include "muse_account_api.h"
+#include "muse_crashlog.h"   /* V1.0.39 reconnect event ring */
+#include "muse_ss.h"         /* V1.0.39 SS slot priority */
 #include "muse_link.h"
 #include "muse_settings.h"
 #include "muse_state.h"
@@ -153,9 +155,17 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define DEAD_US (60 * 1000000LL)           /* nothing from the server, pongs included */
 #define PROBE_IDLE_US (5 * 1000000LL)      /* a turn on a connection this quiet pings it first */
 #define PROBE_US (2 * 1000000LL)           /* ... and replaces it if nothing comes back this soon */
-#define IDLE_CLOSE_US (10 * 60 * 1000000LL)
-#define AUTO_RETRY_MIN_US (5 * 1000000LL)  /* connecting without a turn, after a failure */
+#define IDLE_CLOSE_US (35 * 60 * 1000000LL)  /* V1.0.29: outlast the 30-min dark Wi-Fi nap; ping keeps it alive */
+/* V1.0.39: connecting without a turn, after a failure. Screen on the
+ * backoff is 2 s doubling to 30 s (was 5/120 s: a lit badge sat out
+ * minutes between redials); asleep it still stretches to 120 s. */
+#define AUTO_RETRY_MIN_US (2 * 1000000LL)
 #define AUTO_RETRY_MAX_US (120 * 1000000LL)
+#define AUTO_RETRY_AWAKE_MAX_US (30 * 1000000LL)
+static int64_t auto_retry_max_us(void)
+{
+    return muse_state_asleep() ? AUTO_RETRY_MAX_US : AUTO_RETRY_AWAKE_MAX_US;
+}
 #define FINAL_TIMEOUT_US (15 * 1000000LL)  /* release -> final transcript */
 #define REPLY_TIMEOUT_US (60 * 1000000LL)  /* chat posted -> first assistant message */
 #define TURN_CAP_US (180 * 1000000LL)
@@ -216,6 +226,8 @@ static QueueHandle_t s_cmds, s_events;
 static StreamBufferHandle_t s_in, s_out;
 static std::atomic<uint32_t> s_gen{0};
 static std::atomic<bool> s_resting{false};
+static std::atomic<int64_t> s_resting_since_us{0};   /* V1.0.39: dark spell start */
+static std::atomic<int64_t> s_loop_us{0};   /* V1.0.37 hang heartbeat */
 
 /* ---- Connection ---- */
 
@@ -233,6 +245,11 @@ static conn_t s_conn;
 static bool s_connected;
 static muse_hatch_vm_t s_vm;       /* cached per-VM credentials */
 static bool s_vm_direct;           /* s_vm.vm_token is the device token itself */
+static bool s_502_reresolved;      /* V1.0.41: VM re-resolved once this outage */
+static int s_last_http_status;     /* V1.0.42: last upgrade status, for 502 retry pacing */
+static int64_t s_last_interact_us; /* V1.0.43: last wake/voice press, 502 retry grace */
+static int64_t s_502_log_next_us;  /* V1.0.43: throttle 502 event-ring entries */
+static int s_502_since_log;        /* V1.0.43: 502s suppressed since last entry */
 /* How to authenticate on s_vm: a keyed device's VM gets the device-key
  * handshake (the same driver as the control session), never the keyless
  * one. Holds the device key while s_vm is cached; forget_vm() wipes it. */
@@ -255,6 +272,9 @@ static char s_host[(MUSE_DEVICE_HOST_MAX > MUSE_HOST_MAX ? MUSE_DEVICE_HOST_MAX 
  * if that fails or the connection drops, not after an idle close. */
 static int64_t s_auto_next_us;
 static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
+static int64_t s_connected_since_us;   /* when the live connection came up */
+static std::atomic<bool> s_auto_paused{false};   /* OTA episode: no redial */
+extern "C" void muse_chat_auto_pause(bool paused) { s_auto_paused.store(paused); }
 
 /* ---- Streams on the connection ---- */
 
@@ -615,6 +635,11 @@ static bool read_all(esp_tls_t *tls, uint8_t *buf, size_t len, int64_t by = 0)
 
 static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
 {
+    /* V1.0.37: one deadline for the whole frame. Before, each 512 B
+     * chunk got a fresh 15 s write_all deadline, so a trickling
+     * socket could hold the session task (and the voice turn waiting
+     * on it) for minutes without any single call timing out. */
+    int64_t by = now_us() + IO_TIMEOUT_US;
     uint8_t hdr[14];
     size_t hl;
     hdr[0] = 0x82;   /* FIN | binary */
@@ -636,7 +661,7 @@ static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
     uint32_t key = esp_random();
     memcpy(hdr + hl, &key, 4);
     hl += 4;
-    if (!write_all(tls, hdr, hl)) {
+    if (!write_all(tls, hdr, hl, by)) {
         return false;
     }
     const uint8_t *mk = reinterpret_cast<const uint8_t *>(&key);
@@ -646,7 +671,7 @@ static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
         for (size_t i = 0; i < n; i++) {
             chunk[i] = payload[off + i] ^ mk[(off + i) & 3];
         }
-        if (!write_all(tls, chunk, n)) {
+        if (!write_all(tls, chunk, n, by)) {
             return false;
         }
         off += n;
@@ -675,7 +700,10 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait, int6
         return -1;
     }
     uint8_t hdr[2];
+    /* V1.0.37: one deadline for the whole frame, segments included
+     * (read_all below gets `deadline`, not a fresh timeout each). */
     int64_t deadline = by ? by : now_us() + IO_TIMEOUT_US;
+    by = deadline;
     for (;;) {
         ssize_t n = esp_tls_conn_read(tls, hdr, 1);
         if (n == 1) {
@@ -773,6 +801,44 @@ static void query_escape(const char *in, char *out, size_t cap)
     out[o] = '\0';
 }
 
+/* V1.0.41: the edge's Proxy-Status on a failed upgrade, for the event
+ * ring. A 502 with e.g. error=http_request_error says the gateway could
+ * not reach the VM (sleeping/restarting) -- not a badge network fault,
+ * which is exactly what 2026-12-26 16:18-16:22 looked like from the
+ * badge (Wi-Fi/SS/upload all fine, upgrade 502 for ~3 min, then it
+ * recovered by itself). Session-task-owned. */
+static char s_proxy_status[48];
+
+static void capture_proxy_status(const char *hdr, size_t have)
+{
+    s_proxy_status[0] = '\0';
+    static const char kName[] = "proxy-status:";
+    const size_t kNameLen = sizeof(kName) - 1;
+    for (size_t i = 0; i + kNameLen < have; i++) {
+        size_t j = 0;
+        while (j < kNameLen &&
+               tolower((unsigned char)hdr[i + j]) == kName[j]) {
+            j++;
+        }
+        if (j != kNameLen) {
+            continue;
+        }
+        size_t p = i + kNameLen;
+        while (p < have && (hdr[p] == ' ' || hdr[p] == '\t')) {
+            p++;
+        }
+        size_t o = 0;
+        while (p < have && o + 1 < sizeof(s_proxy_status) &&
+               hdr[p] != '\r' && hdr[p] != '\n' && hdr[p] != ';') {
+            char ch = hdr[p++];
+            s_proxy_status[o++] =
+                (ch >= 32 && ch < 127 && ch != ' ') ? ch : '_';
+        }
+        s_proxy_status[o] = '\0';
+        return;
+    }
+}
+
 /* Returns the HTTP status of the upgrade (101 on success), or 0. */
 static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
 {
@@ -848,6 +914,9 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
     if (have >= 12 && !memcmp(hdr, "HTTP/", 5) && code[0] >= '0' && code[0] <= '9' && code[1] >= '0' &&
         code[1] <= '9' && code[2] >= '0' && code[2] <= '9') {
         status = (code[0] - '0') * 100 + (code[1] - '0') * 10 + (code[2] - '0');
+    }
+    if (status != 101) {
+        capture_proxy_status(hdr, have);
     }
     free(hdr);
     return status;
@@ -1308,12 +1377,18 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     }
     esp_tls_cfg_t cfg = {};
     cfg.crt_bundle_attach = esp_crt_bundle_attach;   // a fallback full handshake verifies as always
-    cfg.timeout_ms = 15000;
+    cfg.timeout_ms = 10000;   /* V1.0.39: was 15 s; a dead SS/TLS path fails sooner */
 #if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
     tls_resume_offer(cfg);
 #endif
+    /* V1.0.39: the home label/settings detail names the real stage. */
+    muse_hatch_report(MUSE_HATCH_TESTING, "TLS...");
     int64_t t0 = now_us();
     if (network_proxy_tls_connect(s_host, strlen(s_host), NOISE_PORT, &cfg, c.tls) != 1) {
+        char ev[40];
+        snprintf(ev, sizeof(ev), "sess tls fail %dms",
+                 (int)((now_us() - t0) / 1000));
+        muse_crashlog_event(ev);
         snprintf(err, err_cap, "Can't reach %s", s_host);
 #if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
         tls_resume_forget();   // never retry with a session that may be what failed
@@ -1326,13 +1401,44 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     tls_resume_keep(c.tls);
 #endif
     int64_t t_tls = now_us();
+    muse_hatch_report(MUSE_HATCH_TESTING, "Session...");
     int status = ws_upgrade(c.tls, s_vm.vm_id, s_vm.vm_token);
     int64_t t_upgrade = now_us();
     *http_status = status;
     if (status != 101) {
+        /* V1.0.43: a long gateway outage logged an upgrade+ps pair per
+         * retry (2026-12-26 18:25-18:32: 20 pairs), flooding the
+         * 48-event ring and pushing out the Wi-Fi down/join events
+         * needed to tell a link drop from a server outage. Log the
+         * first, then one summary a minute with the suppressed count. */
+        bool gw = status == 502 || status == 503 || status == 504;
+        if (!gw || now_us() >= s_502_log_next_us) {
+            char ev[40];
+            if (gw && s_502_since_log > 0) {
+                snprintf(ev, sizeof(ev), "sess upgrade %d x%d %dms", status,
+                         s_502_since_log + 1, (int)((t_upgrade - t0) / 1000));
+            } else {
+                snprintf(ev, sizeof(ev), "sess upgrade %d %dms", status,
+                         (int)((t_upgrade - t0) / 1000));
+            }
+            muse_crashlog_event(ev);
+            if (s_proxy_status[0]) {
+                snprintf(ev, sizeof(ev), "sess ps %.31s", s_proxy_status);
+                muse_crashlog_event(ev);
+            }
+            s_502_since_log = 0;
+            s_502_log_next_us = now_us() + 60 * 1000000LL;
+        } else {
+            s_502_since_log++;
+        }
         ESP_LOGW(TAG, "upgrade rejected: HTTP %d", status);
         if (status == 401 || status == 403) {
             strlcpy(err, "VM refused the token", err_cap);
+        } else if (status == 502 || status == 503 || status == 504) {
+            /* V1.0.41: the gateway answered but could not reach the VM
+             * (sleeping/restarting upstream). Say so: "Can't reach
+             * Muse" read as a badge network fault on 2026-12-26. */
+            snprintf(err, err_cap, "Muse waking (HTTP %d)", status);
         } else {
             snprintf(err, err_cap, "VM connect failed (HTTP %d)", status);
         }
@@ -1356,6 +1462,10 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         noise_device_key_handshake_outcome_t outcome = {};
         noise_device_key_auth_result_t result = device_handshake(&c, &outcome);
         if (result != NOISE_DEVICE_KEY_AUTH_OK) {
+            char ev[40];
+            snprintf(ev, sizeof(ev), "sess noise fail %dms",
+                     (int)((now_us() - t0) / 1000));
+            muse_crashlog_event(ev);
             strlcpy(err, device_auth_error(result), err_cap);
             return false;
         }
@@ -1363,6 +1473,10 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         strlcpy(err, device_auth_error(NOISE_DEVICE_KEY_AUTH_KEY_UNUSABLE), err_cap);
         return false;
     } else if (!noise_handshake(&c)) {
+        char ev[40];
+        snprintf(ev, sizeof(ev), "sess noise fail %lldms",
+                 (long long)((now_us() - t0) / 1000));
+        muse_crashlog_event(ev);
         strlcpy(err, "Noise handshake failed", err_cap);
         return false;
     }
@@ -1376,7 +1490,12 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     c.next_id = 1;
     c.last_rx_us = c.last_ping_us = c.last_use_us = now_us();
     s_connected = true;
+    s_connected_since_us = now_us();
     if (!open_subscription()) {
+        char ev[40];
+        snprintf(ev, sizeof(ev), "sess subscribe fail %dms",
+                 (int)((now_us() - t0) / 1000));
+        muse_crashlog_event(ev);
         strlcpy(err, "Subscribe failed", err_cap);
         return false;
     }
@@ -1384,6 +1503,14 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
              s_vm.vm_id, (int)((now_us() - t0) / 1000), (int)((t_tls - t0) / 1000),
              (int)((t_upgrade - t_tls) / 1000), (int)((t_noise - t_upgrade) / 1000),
              (int)((now_us() - t_noise) / 1000));
+    {
+        char ev[40];
+        snprintf(ev, sizeof(ev), "sess ok tls%d up%d noi%d",
+                 (int)((t_tls - t0) / 1000),
+                 (int)((t_upgrade - t_tls) / 1000),
+                 (int)((now_us() - t_upgrade) / 1000));
+        muse_crashlog_event(ev);
+    }
     return true;
 }
 
@@ -1398,14 +1525,26 @@ static bool ensure_connected(void)
     if (kNoNet || !muse_hatch_configured() || !muse_wifi_connected()) {
         return false;
     }
-    muse_hatch_report(MUSE_HATCH_TESTING, "Connecting...");
+    muse_hatch_report(MUSE_HATCH_TESTING, "Finding VM...");
+    /* V1.0.39: the session dial outranks background SS users. If the
+     * relay's slots are full, shed connections idle 15 s+ (a finished
+     * usage/TTS fetch lingering) before dialling into a rejection. */
+    if (muse_ss_active() && muse_ss_conn_count() >= 4) {
+        muse_ss_close_idle(15000);
+    }
     char err[48] = "";
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!resolve_vm(err, sizeof(err))) {
+            muse_crashlog_event("sess vm fail");
             break;
         }
         int status;
-        if (connect_once(err, sizeof(err), &status)) {
+        bool ok = connect_once(err, sizeof(err), &status);
+        s_last_http_status = status;
+        if (ok) {
+            s_502_reresolved = false;
+            s_502_since_log = 0;
+            s_502_log_next_us = 0;
             /* The settings page shows the VM in its VM ID row. */
             muse_hatch_report_vm(s_vm.vm_id);
             muse_hatch_report(MUSE_HATCH_REACHABLE, "");
@@ -1414,6 +1553,20 @@ static bool ensure_connected(void)
         disconnect(err);
         /* A refused VM token may just be stale: fetch a fresh one once. */
         if ((status == 401 || status == 403) && !s_vm_direct) {
+            forget_vm();
+            continue;
+        }
+        /* V1.0.41: a gateway 502/503/504 can also mean the cached VM
+         * moved or restarted and the edge is routing to a dead
+         * upstream. Re-resolve the VM once per outage and redial at
+         * once; if the upstream is simply waking, the normal backoff
+         * retries take over (2026-12-26: 502s for ~3 min, then the
+         * session recovered on its own). Once per outage only, so a
+         * server-side outage does not hammer the account API. */
+        if ((status == 502 || status == 503 || status == 504) &&
+            !s_502_reresolved && !s_vm_direct) {
+            s_502_reresolved = true;
+            muse_crashlog_event("sess 502 reresolve");
             forget_vm();
             continue;
         }
@@ -3088,6 +3241,22 @@ static void start_tts(void)
          * silent reading pace below (see tts_relay_pump). */
         if (muse_tts_configured() && muse_settings_speaker_on() &&
             muse_settings_volume() > 0 && s_turn.texts) {
+            if (muse_tts_busy()) {
+                /* The shared worker is still on an earlier job (e.g. poker
+                 * speech, or a cancelled fetch draining). Keep the message
+                 * queued and retry instead of silently dropping speech;
+                 * give up only after a generous wait. */
+                if (!s_turn.tts_since_us) {
+                    s_turn.tts_since_us = now_us();
+                    muse_state_set_caption("语音合成中...");
+                }
+                if (now_us() - s_turn.tts_since_us < 35 * 1000000LL) {
+                    return;
+                }
+                ESP_LOGW(TAG, "TTS worker busy for 35 s, showing at reading pace");
+                muse_state_set_caption("语音播报超时");
+                s_turn.tts_since_us = 0;
+            } else {
             char *clean = static_cast<char *>(heap_caps_malloc(2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             bool started = clean &&
                 muse_tts_clean(s_turn.texts + i * TEXT_MAX, clean, 2048) > 0 &&
@@ -3107,8 +3276,9 @@ static void start_tts(void)
                 s_turn.down_rate = 0;
                 mp3dec_init(&s_turn.dec);
                 ESP_LOGI(TAG, "speaking message %s (%u chars) via TTS relay", m.id, (unsigned)m.len);
-                show_reply_start(m);
+                muse_state_set_caption("语音合成中...");
                 return;
+            }
             }
         }
         m.pcm_start = s_turn.pcm_out;
@@ -3218,8 +3388,9 @@ static void tts_relay_pump(void)
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     bool no_audio_yet = s_turn.kbps == 0 && s_turn.mp3_len == 0 &&
                         s_turn.pcm_out == m.pcm_start;
-    if (no_audio_yet && now_us() - s_turn.tts_since_us > 12 * 1000000LL) {
-        ESP_LOGW(TAG, "TTS relay: no audio in 12 s, showing at reading pace");
+    if (no_audio_yet && now_us() - s_turn.tts_since_us > 30 * 1000000LL) {
+        ESP_LOGW(TAG, "TTS relay: no audio in 30 s, showing at reading pace");
+        muse_state_set_caption("语音播报超时");
         muse_tts_cancel();
         s_turn.tts_relay = false;
         s_turn.silent = true;
@@ -3235,6 +3406,9 @@ static void tts_relay_pump(void)
         size_t n = muse_tts_poll(s_turn.mp3 + s_turn.mp3_len, cap, &state);
         if (n) {
             mark(M_MP3);
+            if (no_audio_yet) {
+                show_reply_start(m);   /* synthesis landed: reply takes over */
+            }
             s_turn.mp3_len += n;
         }
     } else {
@@ -3247,7 +3421,13 @@ static void tts_relay_pump(void)
     } else if (state == -1) {
         s_turn.tts_relay = false;
         if (no_audio_yet) {
-            ESP_LOGW(TAG, "TTS relay failed, showing at reading pace");
+            ESP_LOGW(TAG, "TTS relay failed (%d), showing at reading pace",
+                     (int)muse_tts_last_error());
+            muse_state_set_caption(muse_tts_last_error() == MUSE_TTS_ERR_REJECTED
+                                       ? "语音服务被拒绝"
+                                   : muse_tts_last_error() == MUSE_TTS_ERR_CONNECT
+                                       ? "语音服务连不上"
+                                       : "语音播报超时");
             s_turn.silent = true;
             size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX) : m.len;
             m.pcm_start = s_turn.pcm_out;
@@ -3331,6 +3511,15 @@ static void check_turn(void)
     int64_t t = now_us();
     if (s_turn.phase == P_WAIT_FINAL && t - s_turn.end_sent_us > FINAL_TIMEOUT_US) {
         on_dictation_end(true);
+        return;
+    }
+    /* V1.0.37: a listening turn whose end was requested but never
+     * finished sending (record_note stuck behind a dead socket) had
+     * no cap at all -- check_turn only bounded P_WAIT_REPLY. */
+    if (s_turn.phase == P_LISTEN && s_turn.end_requested &&
+        t - s_turn.start_us > TURN_CAP_US) {
+        ESP_LOGW(TAG, "listening turn hit the time cap after release");
+        turn_fail("CAN'T REACH MUSE");
         return;
     }
     if (s_turn.phase != P_WAIT_REPLY) {
@@ -4118,6 +4307,19 @@ static void drop_connection(const char *why)
     noise_device_key_auth_result_t device = s_device_close;
     s_device_close = NOISE_DEVICE_KEY_AUTH_OK;
     disconnect(why);
+    /* V1.0.15: a connection that dies young must grow the backoff, not
+     * reset it. Before, success reset to 5 s and drop never grew it, so
+     * an unstable network redialled TLS+SS every ~5 s forever, churning
+     * internal RAM until free hit 1K. Only a long-lived connection
+     * earns the minimum again. */
+    if (s_connected_since_us &&
+        now_us() - s_connected_since_us > 90 * 1000000LL) {
+        s_auto_backoff_us = AUTO_RETRY_MIN_US;
+    } else {
+        int64_t cap = auto_retry_max_us();
+        s_auto_backoff_us = s_auto_backoff_us * 2 < cap ? s_auto_backoff_us * 2 : cap;
+    }
+    s_connected_since_us = 0;
     s_auto_next_us = now_us() + s_auto_backoff_us;
     if (in_turn) {
         turn_fail("LOST CONNECTION TO MUSE");
@@ -4247,6 +4449,7 @@ static void handle(const cmd_t &cmd)
         s_auto_backoff_us = AUTO_RETRY_MIN_US;
         break;
     case CMD_BEGIN:
+        s_last_interact_us = now_us();
         if (cmd.gen == s_gen.load()) {
             turn_begin(cmd.gen);
         }
@@ -4287,8 +4490,27 @@ static void handle(const cmd_t &cmd)
             turn_fail("CANCELLED");
         }
         break;
-    case CMD_WAKE:   /* only ends hatch_task's resting wait */
+    case CMD_WAKE: {   /* V1.0.29: screen woke: verify/redial now, no backoff wait */
+        s_last_interact_us = now_us();
+        s_auto_backoff_us = AUTO_RETRY_MIN_US;
+        s_auto_next_us = 0;
+        if (s_connected) {
+            /* V1.0.39: after a long dark spell with nothing heard for
+             * 30 s+, the connection is certainly dead (NAT/nap): drop it
+             * outright instead of spending the 2 s probe first. A
+             * recently-heard connection still gets the probe. */
+            int64_t dark_since = s_resting_since_us.exchange(0);
+            bool long_dark = dark_since && now_us() - dark_since > 5 * 60 * 1000000LL;
+            if (long_dark && now_us() - s_conn.last_rx_us > 30 * 1000000LL) {
+                muse_crashlog_event("sess wake drop");
+                drop_connection("dead after long dark");
+            } else {
+                connection_answers();   /* dead after dark: drop now, loop redials at once */
+            }
+            s_auto_next_us = 0;   /* V1.0.39: drop_connection set a wait; wake redials now */
+        }
         break;
+    }
 #if CONFIG_MUSE_PHOTO_NOTES
     case CMD_PHOTO:
         photo_attach(cmd.text, cmd.len, cmd.gen);
@@ -4390,6 +4612,7 @@ static void hatch_task(void *arg)
 {
     (void)arg;
     for (;;) {
+        s_loop_us.store(now_us());   /* V1.0.37 hang heartbeat */
         cmd_t cmd;
         /* Resting, the socket's keepalive (PING_US) needs no quicker polls.
          * Resting unconnected, Wi-Fi may nap (muse_wifi_nap): wait for a
@@ -4421,16 +4644,38 @@ static void hatch_task(void *arg)
 #endif
         if (!s_connected) {
             if (!muse_wifi_connected()) {
-                s_auto_next_us = 0;
-                s_auto_backoff_us = AUTO_RETRY_MIN_US;
-            } else if (muse_hatch_configured() && now_us() >= s_auto_next_us) {
+                s_auto_next_us = 0;   /* keep backoff: Wi-Fi flaps must not reset it */
+            } else if (!s_auto_paused.load() && muse_hatch_configured() &&
+                       now_us() >= s_auto_next_us) {
                 if (ensure_connected()) {
-                    s_auto_next_us = INT64_MAX;   /* until it drops */
-                    s_auto_backoff_us = AUTO_RETRY_MIN_US;
+                    s_auto_next_us = INT64_MAX;   /* until it drops; backoff judged at drop */
                 } else {
-                    s_auto_next_us = now_us() + s_auto_backoff_us;
-                    s_auto_backoff_us = s_auto_backoff_us * 2 < AUTO_RETRY_MAX_US ? s_auto_backoff_us * 2
-                                                                                   : AUTO_RETRY_MAX_US;
+                    /* V1.0.42: a gateway 502/503/504 means Wi-Fi/SS/TLS
+                     * all work and the VM upstream is waking; the edge
+                     * recovers on its own schedule (2026-12-26: ~115 s
+                     * of 502s while the awake backoff grew to 30 s, so
+                     * Ready lagged recovery by up to half a minute and
+                     * voice turns in between errored). While the screen
+                     * is on, poll every 4 s instead of backing off;
+                     * asleep keeps the long stretch. */
+                    /* V1.0.43: the 4 s poll also holds for 3 min after
+                     * a wake/voice press even if the screen darks again
+                     * (2026-12-26 18:26 dark -> backoff stretched to
+                     * 68-94 s gaps while the user was still waiting;
+                     * recovery then lagged by up to ~1.5 min). */
+                    bool waking = (s_last_http_status == 502 ||
+                                   s_last_http_status == 503 ||
+                                   s_last_http_status == 504) &&
+                                  (!muse_state_asleep() ||
+                                   now_us() - s_last_interact_us < 180 * 1000000LL);
+                    if (waking) {
+                        s_auto_backoff_us = 4 * 1000000LL;
+                        s_auto_next_us = now_us() + s_auto_backoff_us;
+                    } else {
+                        s_auto_next_us = now_us() + s_auto_backoff_us;
+                        int64_t cap = auto_retry_max_us();
+                        s_auto_backoff_us = s_auto_backoff_us * 2 < cap ? s_auto_backoff_us * 2 : cap;
+                    }
                 }
             }
             continue;
@@ -4598,6 +4843,33 @@ extern "C" bool muse_hatch_ready(void)
     return s_cmds && muse_hatch_configured() && muse_wifi_connected();
 }
 
+extern "C" uint32_t muse_chat_heartbeat_ms(void)
+{
+    int64_t t = s_loop_us.load();
+    if (!t) return 0;
+    int64_t d = (now_us() - t) / 1000;
+    return d < 0 ? 0 : d > UINT32_MAX ? UINT32_MAX : (uint32_t)d;
+}
+
+extern "C" void muse_chat_where(char *buf, unsigned cap)
+{
+    static const char *const phases[] = { "idle", "listen", "wait_final",
+                                          "wait_reply" };
+    int64_t t = now_us();
+    snprintf(buf, cap,
+             "phase %s conn %d turn %llds acked %d busy %d msgs %d "
+             "tts %d silent %d relay %d rx %llds",
+             phases[s_turn.phase & 3], (int)s_connected,
+             (long long)(s_turn.phase == P_IDLE
+                             ? 0
+                             : (t - s_turn.start_us) / 1000000),
+             (int)s_turn.acked, (int)s_turn.agent_busy, s_turn.nmsgs,
+             s_turn.tts_msg, (int)s_turn.silent, (int)s_turn.tts_relay,
+             (long long)(s_connected
+                             ? (t - s_conn.last_rx_us) / 1000000
+                             : -1));
+}
+
 #if CONFIG_MUSE_RESEND_NOTES
 static muse_chat_fail_t s_last_fail;   /* voice task: muse_chat_turn_failure() */
 
@@ -4680,7 +4952,11 @@ extern "C" void muse_hatch_turn_cancel(void)
 
 extern "C" void muse_hatch_set_resting(bool resting)
 {
-    if (s_resting.exchange(resting) && !resting) {
+    bool was = s_resting.exchange(resting);
+    if (resting && !was) {
+        s_resting_since_us.store(now_us());
+    }
+    if (was && !resting) {
         post(CMD_WAKE, 0);
     }
 }

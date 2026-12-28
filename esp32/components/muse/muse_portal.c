@@ -43,7 +43,7 @@ static const char *TAG = "muse_portal";
 #define HTTP_TIMEOUT_MS 8000
 #define PAGE_CAP (64 * 1024)      /* login page HTML kept (PSRAM) */
 #define BODY_CAP 4096             /* form submission body */
-#define CHECK_INTERVAL_S 240      /* re-probe cadence while online */
+#define CHECK_INTERVAL_S 900      /* re-probe cadence while online (V1.0.15: was 240, churn) */
 #define NET_EPISODE_PAUSE_S 900   /* after bounded net fails, long pause */
 
 typedef struct {
@@ -285,6 +285,7 @@ static esp_err_t http_event(esp_http_client_event_t *evt)
 static bool http_direct(const char *url, const char *post_body,
                         const char *cookie, http_resp_t *r)
 {
+    if (atomic_load(&s_paused)) return false;   /* OTA shed: start nothing new */
     char *body_buf = r->body;
     size_t body_cap = r->body_cap;
     char saved_cookie[sizeof(r->cookie)];
@@ -328,7 +329,9 @@ static bool http_direct(const char *url, const char *post_body,
         r->status = esp_http_client_get_status_code(c);
         if (r->body && r->body_cap > 1) {
             size_t got = 0;
+            int64_t deadline = esp_timer_get_time() + 20 * 1000000LL;
             while (got < r->body_cap - 1) {
+                if (esp_timer_get_time() > deadline) break;   /* trickle cap */
                 int n = esp_http_client_read(c, r->body + got,
                                              (int)(r->body_cap - 1 - got));
                 if (n <= 0) break;
@@ -791,13 +794,16 @@ static void worker_task(void *arg)
 
 static void worker_ensure(void)
 {
-    if (s_worker_started) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_worker_started, &expected, true)) {
+        return;   /* V1.0.15: CAS claim, concurrent first calls made two workers */
+    }
     if (!s_wake) s_wake = xSemaphoreCreateBinary();
-    if (xTaskCreateWithCaps(worker_task, "muse_portal", WORKER_STACK, NULL, 4,
-                            NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
-        s_worker_started = true;
-    } else {
+    if (!s_wake ||
+        xTaskCreateWithCaps(worker_task, "muse_portal", WORKER_STACK, NULL, 4,
+                            NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "couldn't start portal worker");
+        atomic_store(&s_worker_started, false);   /* allow retry */
     }
 }
 
@@ -808,7 +814,7 @@ static void portal_status_print(void)
     muse_portal_config_t cfg;
     muse_portal_get_config(&cfg);
     char state[160];
-    static char diag[2048];
+    static EXT_RAM_BSS_ATTR char diag[2048];   /* V1.0.15: not internal .bss */
     muse_portal_status(state, sizeof(state), diag, sizeof(diag));
     printf("@portal %s user=%s password=%s state=%s\n",
            cfg.on ? "on" : "off", cfg.user[0] ? cfg.user : "(unset)",

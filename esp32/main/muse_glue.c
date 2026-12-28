@@ -73,6 +73,7 @@
 #include "muse_ui.h"
 #include "muse_local_press.h"
 #include "muse_passcode.h"
+#include "muse_crashlog.h"   // V1.0.39 reconnect event ring
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
@@ -107,13 +108,17 @@ static const char *TAG = "link.muse";
 #define KEEP_JOIN_SAVED BIT6    // switch to s_join_saved_ssid with its stored password
 
 #define CONNECT_TIMEOUT_MS 20000
-#define RETRY_MIN_US (5LL * 1000 * 1000)
+// V1.0.39: screen on, a failed join retries from 2 s up to 8 s (was 5/15 s:
+// the join itself already burned up to 20 s, so the wait only added dead
+// time in front of a lit "Reconnecting"). Asleep it still doubles to 60 s.
+#define RETRY_MIN_US (2LL * 1000 * 1000)
 #define RETRY_MAX_US (60LL * 1000 * 1000)
-#define RETRY_AWAKE_MAX_US (15LL * 1000 * 1000)   // screen on: it says it's reconnecting
-// No saved network nearby: look again after this, doubling up to a minute with
-// the screen on and ten asleep.
+#define RETRY_AWAKE_MAX_US (8LL * 1000 * 1000)   // screen on: it says it's reconnecting
+// No saved network nearby: look again after this, doubling up to ten minutes
+// asleep. Screen on the wait is capped at 12 s (V1.0.39; was 60 s, so a
+// wake just after a look that found nothing sat out most of a minute).
 #define AWAY_MIN_US (30LL * 1000 * 1000)
-#define AWAY_AWAKE_MAX_US (60LL * 1000 * 1000)
+#define AWAY_AWAKE_MAX_US (12LL * 1000 * 1000)
 #define AWAY_MAX_US (10LL * 60 * 1000 * 1000)
 #define AWAY_FRESH_US (10LL * 1000 * 1000)   // a look this recent that found none stands
 #define SCAN_MAX 16
@@ -159,6 +164,7 @@ static volatile bool s_chosen;  // s_ssid was just chosen: join it, not whicheve
 static char s_join_saved_ssid[MUSE_SSID_MAX + 1];  // KEEP_JOIN_SAVED: switch to this saved network
 static volatile bool s_join_saved_pending;
 static volatile bool s_away;    // no saved network showed up in the last scan
+static volatile bool s_force_try;   // V1.0.39: a wake/press asked: join now, no away suppression
 
 static muse_wifi_ap_t s_aps[SCAN_MAX];
 static int s_ap_count;
@@ -810,13 +816,14 @@ static void keeper_task(void *arg) {
             app_ble_companion_set(muse_settings_ble_on());
         }
         if (pending & KEEP_WIFI) {
+            // V1.0.39: a wake, a press or a settings change retries at once,
+            // unconditionally. Before, a look that found nothing within
+            // AWAY_FRESH_US suppressed the retry, so waking the screen just
+            // after that look sat out the whole away wait (25-55 s) lit.
             backoff = RETRY_MIN_US;
-            // Muse starting up, or the screen waking, just after a look found
-            // nothing would only look again.
-            if (!s_away || !none_nearby_lately()) {
-                next_try = 0;
-                away_backoff = AWAY_MIN_US;
-            }
+            away_backoff = AWAY_MIN_US;
+            next_try = 0;
+            s_force_try = true;
         }
 
         bool have = s_ssid[0] != '\0' || WIFI_OVERRIDE;
@@ -836,7 +843,9 @@ static void keeper_task(void *arg) {
             }
             joined_gen = s_creds_gen;
             s_away = false;
+            s_force_try = false;
         } else if (s_nap) {
+            s_force_try = false;   // napping wins; waking kicks afresh
             // Once per nap, even if Wi-Fi had already dropped: it stops
             // wifi_mgr's and Link's retries too. Retried each pass while
             // another setup operation holds the gate.
@@ -853,14 +862,18 @@ static void keeper_task(void *arg) {
             backoff = RETRY_MIN_US;
             away_backoff = AWAY_MIN_US;
             s_away = false;
+            s_force_try = false;
         } else if (!WIFI_OVERRIDE && !s_editing && esp_timer_get_time() >= next_try) {
             // NVS has Muse's changes (s_editing is clear), so Link joins from
             // the same list the settings show.
             uint32_t gen = s_creds_gen;
             bool first = s_chosen;
             s_chosen = false;
+            bool force = s_force_try;   // V1.0.39: wake/press: really look
+            s_force_try = false;
             app_wifi_join_t r;
-            if (!first && none_nearby_lately()) {
+            int64_t join_t0 = esp_timer_get_time();
+            if (!first && !force && none_nearby_lately()) {
                 r = APP_WIFI_NOT_NEARBY;   // Link's join at boot just looked
             } else {
                 s_joining = true;
@@ -869,10 +882,20 @@ static void keeper_task(void *arg) {
                 } else {
                     ESP_LOGI(TAG, "looking for a saved wifi network");
                 }
+                muse_crashlog_event(force ? "wifi join kick" : "wifi join");
                 r = app_wifi_join_saved(CONNECT_TIMEOUT_MS, first);
                 s_joining = false;
             }
             int64_t now = esp_timer_get_time();
+            {
+                char ev[40];
+                snprintf(ev, sizeof(ev), "wifi %s %llds",
+                         r == APP_WIFI_JOINED ? "joined" :
+                         r == APP_WIFI_NOT_NEARBY ? "away" :
+                         r == APP_WIFI_FAILED ? "failed" : "busy",
+                         (long long)((now - join_t0) / 1000000));
+                muse_crashlog_event(ev);
+            }
             if (r == APP_WIFI_JOINED) {
                 set_fail("");
                 s_away = false;
@@ -883,26 +906,34 @@ static void keeper_task(void *arg) {
                 away_backoff = AWAY_MIN_US;
             } else if (r == APP_WIFI_NOT_NEARBY) {
                 // Quietly: nothing here touches the screen. Waking it or a
-                // talk press looks again at once (muse_wifi_apply), unless
-                // this look was just now.
+                // talk press looks again at once (muse_wifi_apply, V1.0.39
+                // unconditionally); otherwise at most AWAY_AWAKE_MAX_US lit.
                 set_fail("No saved network nearby");
                 s_away = true;
-                int64_t wait = muse_state_asleep() || away_backoff < AWAY_AWAKE_MAX_US ? away_backoff
-                                                                                      : AWAY_AWAKE_MAX_US;
+                bool asleep = muse_state_asleep();
+                int64_t wait = asleep || away_backoff < AWAY_AWAKE_MAX_US ? away_backoff
+                                                                          : AWAY_AWAKE_MAX_US;
                 next_try = now + wait;
-                away_backoff = away_backoff * 2 > AWAY_MAX_US ? AWAY_MAX_US : away_backoff * 2;
+                // Only grow the asleep wait while asleep: a lit spell must
+                // not leave the first dark look minutes out.
+                if (asleep) {
+                    away_backoff = away_backoff * 2 > AWAY_MAX_US ? AWAY_MAX_US : away_backoff * 2;
+                }
                 ESP_LOGI(TAG, "no saved wifi network nearby; looking again in %d s", (int)(wait / 1000000));
             } else if (r == APP_WIFI_FAILED) {
                 set_fail("Can't join; retrying");
                 s_away = false;
                 // Waking the screen or a talk press retries at once
                 // (muse_wifi_apply).
-                int64_t wait = muse_state_asleep() || backoff < RETRY_AWAKE_MAX_US ? backoff : RETRY_AWAKE_MAX_US;
+                bool asleep = muse_state_asleep();
+                int64_t wait = asleep || backoff < RETRY_AWAKE_MAX_US ? backoff : RETRY_AWAKE_MAX_US;
                 next_try = now + wait;
-                backoff = backoff * 2 > RETRY_MAX_US ? RETRY_MAX_US : backoff * 2;
+                int64_t cap = asleep ? RETRY_MAX_US : RETRY_AWAKE_MAX_US;
+                backoff = backoff * 2 > cap ? cap : backoff * 2;
             } else {
                 // Another setup operation had the radio; soon, as it was.
                 s_chosen = s_chosen || first;
+                s_force_try = s_force_try || force;
                 next_try = now + 1000 * 1000;
             }
             s_linked = config_is_provisioned();
